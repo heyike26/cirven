@@ -36,6 +36,7 @@ python -m apps.api serve
 
 - [开发、调试与验证](docs/DEVELOPMENT.md)
 - [开发工具和依赖来源](docs/TOOLS.md)
+- [工作流审批与验证](docs/WORKFLOW_VERIFICATION.md)
 - [工程工作流设计](docs/ENGINEERING_WORKFLOW_HARNESS.zh-CN.md)
 - [第三方许可说明](NOTICE.md)
 

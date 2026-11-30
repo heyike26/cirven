@@ -130,12 +130,17 @@ def create_server(ctx, marker=None):
         return workspace.file_write(ctx,path,content,expected_sha256)
 
     def complete_design_item(design_id:str,file_receipts:list[str]) -> dict:
-        """Close one approved design item against the verified current file receipt IDs; cite this design_item id in evidence_refs."""
+        """Check the approved file expectations against current file receipts, then close the design item. Cite the returned ID in evidence_refs."""
         return workspace.complete_design_item(ctx,design_id,file_receipts)
 
     def run_check(case_id:str,path:str,mode:str,expected:str="") -> dict:
         """Check actual file bytes. Modes: python_syntax, json_valid, sha256_equals, text_equals."""
         return workspace.check(ctx,case_id,path,mode,expected)
+
+    def run_browser_display(case_id:str,action_id:str) -> dict:
+        """Observe visible text in the approved HTML using the host's independent browser."""
+        from packages.dynamic_workflow.stage_browser_observation import run_browser_display as observe
+        return observe(ctx,case_id,action_id)
 
     def run_suite(case_id:str,argv:list[str],timeout_seconds:int=120) -> dict:
         """Run the approved container command. The host applies approved standard input, expectations and any contrast input from the case."""
@@ -143,7 +148,7 @@ def create_server(ctx, marker=None):
         return run(ctx,case_id,argv,timeout_seconds)
 
     def package_files(path:str,members:list[str],expected_sha256:str="") -> dict:
-        """Package exactly the listed visible files into a deterministic ZIP; returns the actual file receipt and digest."""
+        """Package the listed visible files into a deterministic ZIP and preserve direct launch for reviewed programs."""
         return workspace.package_files(ctx,path,members,expected_sha256)
 
     def build_artifacts(design_id:str) -> dict:
@@ -168,7 +173,19 @@ def create_server(ctx, marker=None):
         from packages.dynamic_workflow.stage_connectors import as_tool_result, call_connector as calling
         return as_tool_result(await calling(ctx,server,tool,arguments,case_id,check_pointer,expected_json))
 
-    for handler in (workspace_list,workspace_read,workspace_write,complete_design_item,run_check,run_suite,package_files,build_artifacts,delegate,list_connector_tools,call_connector):
+    async def run_hardware_transition(case_id:str,action_id:str) -> dict:
+        """Execute the approved transition. An unresolved command is checked with a read only."""
+        from packages.dynamic_workflow.stage_connectors import run_hardware_transition as execute
+        return await execute(ctx,case_id,action_id)
+
+    async def run_connector_measurement(case_id:str,action_id:str) -> dict:
+        """Measure one approved test action using its fixed connector and numeric limits."""
+        from packages.dynamic_workflow.stage_connectors import run_connector_measurement as execute
+        return (await execute(ctx,case_id,action_id))["receipt"]
+
+    for handler in (workspace_list,workspace_read,workspace_write,complete_design_item,run_check,run_suite,run_browser_display,
+                    package_files,build_artifacts,delegate,list_connector_tools,call_connector,run_hardware_transition,
+                    run_connector_measurement):
         if handler.__name__ in allowed:server.tool()(_guard(ctx,handler,budget))
     return server
 

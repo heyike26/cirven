@@ -12,7 +12,7 @@ export function hasImprovementSource(stage:RunStage){
  return sourceFields.some(key=>Array.isArray(stage.artifact?.[key])&&stage.artifact[key].length>0);
 }
 
-export default function WorkflowImprovement(p:{run:StageRun;stage:RunStage;catalog:Catalog;readOnly:boolean;
+export default function WorkflowImprovement(p:{run:StageRun;stage:RunStage;catalog:Catalog;readOnly:boolean;requiresRecheck:boolean;
  t:(zh:string,en:string)=>string;onManage:()=>void;onSaved:(value:Definition)=>void;onOpenDefinition:(id:string)=>void}){
  const t=p.t;
  const [open,setOpen]=createSignal(false),[error,setError]=createSignal(''),[saving,setSaving]=createSignal(false);
@@ -28,6 +28,7 @@ export default function WorkflowImprovement(p:{run:StageRun;stage:RunStage;catal
  const source=()=>sourceItems().find(item=>item.key===sourceKey())??sourceItems()[0];
  const target=()=>p.run.definition.nodes.find(node=>node.id===targetId());
  const approved=()=>p.stage.status==='approved'?p.stage.approval_sha256:undefined;
+ const canSave=()=>!!approved()&&!p.readOnly&&!p.requiresRecheck;
  const sourceItems=createMemo(()=>sourceFields.flatMap(field=>(Array.isArray(p.stage.artifact?.[field])?p.stage.artifact[field] as string[]:[]).map((text,index)=>({
   field,index,text,key:field+':'+index,label:(field==='lessons'?t('经验','Lesson'):t('建议','Suggestion'))+' '+(index+1),
  }))));
@@ -92,7 +93,7 @@ export default function WorkflowImprovement(p:{run:StageRun;stage:RunStage;catal
    mode:mode(),...(mode()==='copy'?{copy_name:name().trim()}:{})};
  }
  async function submit(){
-  if(saving()||p.readOnly)return;
+  if(saving()||!canSave())return;
   let value=pending();
   if(!value){
    const request=prepare();
@@ -138,7 +139,8 @@ export default function WorkflowImprovement(p:{run:StageRun;stage:RunStage;catal
        <For each={sourceItems()}>{item=><option value={item.key}>{item.label}</option>}</For>
       </select></label>
       <blockquote class="wf-improvement-source">{source()?.text}</blockquote>
-      <Show when={approved()&&!p.readOnly} fallback={<p class="wf-muted">{approved()?
+      <Show when={canSave()} fallback={<p class="wf-muted">{p.requiresRecheck?
+       t('阶段依据需要复核。这里仍可查看已保存的改进。','This stage needs review. Saved improvements remain available here.'):approved()?
        t('可查看已保存的改进。','Saved improvements are available to review.'):
        t('阶段审核通过后，经验可用于后续工作流。','Use this lesson in future workflows after approval.')}</p>}>
        <div class="wf-controls">
@@ -170,7 +172,7 @@ export default function WorkflowImprovement(p:{run:StageRun;stage:RunStage;catal
        <button class="wf-link" type="button" onClick={()=>{close();p.onOpenDefinition(item.definition.id);}}>{t('在流程库中查看','View in workflow library')}</button>
       </li>}</For></ul></details></Show>
     </div>
-    <Show when={approved()&&!p.readOnly}><div class="wf-improvement-actions">
+    <Show when={canSave()}><div class="wf-improvement-actions">
      <button type="button" disabled={!!pending()||saving()} onClick={()=>{close();p.onManage();}}>{t('管理已注册能力','Manage registered capabilities')}</button>
      <button type="submit" class="wf-primary" aria-disabled={saving()||!pending()&&!prepare()}>
       {saving()?t('正在保存…','Saving…'):pending()?t('核对或重试原保存','Check or retry original save'):t('保存改进','Save improvement')}

@@ -27,6 +27,7 @@ export default function WorkflowManualChecks(p:{
  actions:ManualAction[];records:ManualCheck[];drafts:Record<string,ManualDraft>;readOnly:boolean;busy:boolean;
  loadBench:(action:ManualAction,signal:AbortSignal)=>Promise<BenchContext>;fileHref:(id:string)=>string;retest:boolean;
  draftScope:string;attachmentHref:(receipt:string,id:string)=>string;
+ failure?:{key:string;message:string};
  onDraft:(key:string,draft:ManualDraft)=>void;
  onSave:(action:ManualAction,draft:ManualDraft,attachments:ManualFileUpload[])=>Promise<boolean>;
  t:(zh:string,en:string)=>string
@@ -41,7 +42,8 @@ export default function WorkflowManualChecks(p:{
  let firmwareRead:AbortController|undefined;
  let fileRequest=0,disposed=false;
  onCleanup(()=>{firmwareRead?.abort();disposed=true;});
- const formId=createUniqueId();
+ const formId=createUniqueId(),feedbackId=createUniqueId();
+ const feedback=()=>p.failure&&p.failure.key===selected()?p.failure.message:undefined;
  const choice=()=>p.actions.find(action=>action.key===selected());
  const draft=()=>p.drafts[selected()]??emptyDraft;
  const history=()=>p.records.filter(record=>record.case_id===choice()?.caseId&&record.action_id===choice()?.id);
@@ -180,6 +182,7 @@ export default function WorkflowManualChecks(p:{
    </details></Show>
   </section>}</Show>
  </div><Show when={choice()&&!p.readOnly}><footer class="wf-manual-actions">
-  <button type="submit" form={formId} class="wf-primary" disabled={p.busy||saving()||filesState()!=='ready'||!draft().status||!draft().environment.trim()||!draft().observation.trim()||!benchReady()}>{p.t('保存实测记录','Save observation')}</button>
+  <p class="wf-manual-feedback" id={feedbackId} role="alert" tabindex={feedback()?0:undefined}>{feedback()}</p>
+  <button type="submit" form={formId} aria-describedby={feedback()?feedbackId:undefined} class="wf-primary" disabled={p.busy||saving()||filesState()!=='ready'||!draft().status||!draft().environment.trim()||!draft().observation.trim()||!benchReady()}>{p.t('保存实测记录','Save observation')}</button>
  </footer></Show></div>;
 }

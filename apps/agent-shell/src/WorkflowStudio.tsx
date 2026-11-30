@@ -1,9 +1,10 @@
 import {batch,createEffect,createMemo,createSignal,For,onCleanup,onMount,Show,untrack} from 'solid-js';
 import {ApiError,operationId} from './api';
-import {blankNode,draftKey,emptyCatalog,selectStage,stageApi,stageModeKey,type Catalog,type CoverageOverviewRow,type CoverageQuery,type CoverageRecord,type CoverageSelector,type CoverageTarget,type Definition,type DefinitionImprovementSource,type DialogueReference,type FollowUpType,type Kernel,type PendingTransition,type RunStage,type Scope,type StageDestination,type StageIndex,type StageKind,type StageRun,type TransitionKind,type TransitionPlan} from './stage-workflows';
+import {blankNode,deliveryTestGapKey,deliveryTestGaps,draftKey,emptyCatalog,selectStage,stageApi,stageModeKey,type Catalog,type CoverageOverviewRow,type CoverageQuery,type CoverageRecord,type CoverageSelector,type CoverageTarget,type Definition,type DefinitionImprovementSource,type DialogueReference,type FollowUpType,type Kernel,type PendingTransition,type RunStage,type Scope,type StageDestination,type StageIndex,type StageKind,type StageRun,type TransitionKind,type TransitionPlan} from './stage-workflows';
 import {clearTransitionRetryKey,matchesTransition,readPendingTransition,settleStageDraft,settleTransitionDraft} from './workflow-transition';
 import StageDefinitionEditor from './StageDefinitionEditor';
 import WorkflowStagePage from './WorkflowStagePage';
+import type {StageInputIdentity} from './stage-workflows';
 import WorkflowKernelSettings from './WorkflowKernelSettings';
 import WorkflowDialog from './WorkflowDialog';
 import WorkflowDefinitionHistory from './WorkflowDefinitionHistory';
@@ -17,7 +18,7 @@ import './stage-workflow.css';
 
 export type WorkflowArrival={run:string;node:string;conversation:string;previous:string;kind:TransitionKind|'source'};
 export type WorkflowViewContext={title:string;readonly:boolean};
-type SavedStageLink=WorkflowArrival&{kind:TransitionKind;targetName:string;operation?:string;historical?:boolean};
+type SavedStageLink=WorkflowArrival&{kind:TransitionKind;targetName:string;operation?:string;historical?:boolean;sourceSession?:string};
 type DefinitionSave={id:string;conversation:string;edit:string;value:Definition};
 type DefinitionDraft={value:Definition;edit:string;pending?:DefinitionSave;conflict?:boolean};
 type CoverageOverviewView={run:string;page:string;reading:OverviewReading};
@@ -36,11 +37,15 @@ function readStageLink(key:string):SavedStageLink|undefined{
   if(!value||typeof value.kind!=='string'||!['approve','rework','revise','start'].includes(value.kind))return;
   if(!['run','node','conversation','previous','targetName'].every(field=>typeof value[field]==='string'&&String(value[field]).length>0))return;
   if(value.historical!==undefined&&typeof value.historical!=='boolean')return;
+  if(value.sourceSession!==undefined&&(typeof value.sourceSession!=='string'||!value.sourceSession))return;
   return value as SavedStageLink;
  }catch{/* The authoritative stage is still available from the project directory. */}
 }
 
 export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:WorkflowArrival|undefined)=>void;onArrivalShown:(a:WorkflowArrival)=>void;onViewContext:(scope:Scope,view:WorkflowViewContext|undefined)=>void;scope:Scope;locale:string;archived:boolean;initial?:StageIndex;capabilitiesOpen:boolean;onManageCapabilities:()=>void;onDirectory:(run:StageRun)=>void;onChild:(id:string,destination?:StageDestination)=>Promise<void>}){
+ const [inputSourceReturn,setInputSourceReturn]=createSignal<{
+  run:string;origin:string;originSession:string;targetSession:string;top:number;
+ }>();
  const t=(zh:string,en:string)=>p.locale==='en'?en:zh;
  const [index,setIndex]=createSignal<StageIndex>(),[catalog,setCatalog]=createSignal<Catalog>(emptyCatalog()),[catalogError,setCatalogError]=createSignal('');
  const [definition,setDefinition]=createSignal('default'),[runId,setRunId]=createSignal(''),[page,setPage]=createSignal('');
@@ -70,11 +75,16 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
  const [pendingTransition,setPendingTransition]=createSignal(readPendingTransition(pendingKey));
  const [checkingTransition,setCheckingTransition]=createSignal(false),[missingTransition,setMissingTransition]=createSignal(false);
  const [transitionError,setTransitionError]=createSignal(''),[transitionNotice,setTransitionNotice]=createSignal('');
+ const [reviewScrollFloor,setReviewScrollFloor]=createSignal<{key:string;height:number}>();
  const [savedStage,setSavedStage]=createSignal(readStageLink(linkKey));
  const [showSavedStage,setShowSavedStage]=createSignal(!!savedStage());
  const [openingSavedStage,setOpeningSavedStage]=createSignal(false);
  const run=()=>index()?.runs.find(x=>x.id===runId());
- const sourceWasReplaced=()=>savedStage()?.run===runId()&&(savedStage()?.kind==='rework'||savedStage()?.kind==='revise');
+ const sourceWasReplaced=()=>{
+  const link=savedStage();
+  return !!link&&link.run===runId()&&(link.kind==='rework'||link.kind==='revise'||
+   link.kind==='approve'&&!!link.sourceSession&&link.sourceSession===stage()?.stage_session_id);
+ };
  const canOpenSavedStage=()=>!!index()&&!loading()&&!openingSavedStage()&&!busy()&&!sending()&&!checkingTransition();
  const awaitingReceipt=()=>!!pendingTransition()&&!busy()&&!sending()&&!savedStage();
  const selected=()=>index()?.definitions.find(x=>x.id===definition());
@@ -111,11 +121,30 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
   }
   catch(e){if(rejected(e))clearPending(operation_id);throw e;}
  }
+ async function readTransition(request:PendingTransition){
+  const ref={project_id:scope.project_id,conversation_id:request.request_conversation_id};
+  const receipt=await stageApi.transitionReceipt(ref,request.operation_id,control.signal);
+  if(!matchesTransition(request,receipt,scope.project_id))throw Error(t('回执与原操作不一致。','The receipt does not match the original request.'));
+  return receipt;
+ }
+ const approvalReviewNotice=()=>t('原审批已保存。继续前请复核阶段依据。','The original approval was saved. Review the stage evidence before continuing.');
+ const approvalChangedNotice=()=>t('原审批已保存，工作流随后已有更新。','The original approval was saved. The workflow has since changed.');
+ async function refreshTransitionNotice(message:string,keepPosition=false){
+  // Keep the scroll range when the committed approval removes the old footer.
+  const reviewKey=keepPosition&&readingKey();
+  if(reviewKey&&root?.scrollTop){
+   const column=root.querySelector('.wf-column');
+   if(column)setReviewScrollFloor({key:reviewKey,height:Math.ceil(column.getBoundingClientRect().height)});
+  }
+  if(!await reload()||!current())return false;
+  setTransitionNotice(message);
+  return true;
+ }
+ const focusTransitionNotice=()=>queueMicrotask(()=>root?.querySelector<HTMLElement>('[data-transition-next]')?.focus({preventScroll:true}));
  async function checkTransition(retry=false){
   const request=pendingTransition();
   if(!request||!canOpenSavedStage()||retry&&(!missingTransition()||p.archived))return;
   const restoreFocus=root?.querySelector('.wf-transition-recovery')?.contains(document.activeElement);
-  const ref={project_id:scope.project_id,conversation_id:request.request_conversation_id};
   let submission:unknown,replied=false;
   setCheckingTransition(true);setTransitionError('');
   try{
@@ -123,24 +152,28 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
     try{await stageApi.submitTransition(scope.project_id,request);replied=true;}
     catch(e){submission=e;}
    }
-   const result=await stageApi.transitionReceipt(ref,request.operation_id,control.signal);
+   const result=await readTransition(request);
    if(!current()||pendingTransition()!==request)return;
-   if(!matchesTransition(request,result,scope.project_id))throw Error(t('回执与原操作不一致。','The receipt does not match the original request.'));
    settleTransitionDraft(owner(),request);
    if(result.target&&(result.target_current||result.target_historical)){
     rememberSavedStage({run:result.run_id,node:result.target.node_id,conversation:result.target.stage_session_id,
      targetName:result.target.stage_name,previous:result.previous,kind:result.kind,operation:result.operation_id,
-     historical:result.target_historical},true);
+     historical:result.target_historical,sourceSession:result.source_stage_session_id??undefined},true);
    }else{
-    await reload();
-    if(!current())return;
-    setTransitionNotice(result.target_current
-     ?t('审核已保存，工作流已完成。','Approval saved. The workflow is complete.')
+    const message=result.review_required?approvalReviewNotice()
+     :result.target_current?t('审核已保存，工作流已完成。','Approval saved. The workflow is complete.')
      :result.target?t('原操作已保存，原阶段暂不可查看。','The original request was saved. Its destination is unavailable.')
-      :t('原审核已保存，工作流随后已有更新。','The original approval was saved. The workflow has since changed.'));
+      :approvalChangedNotice();
+    const refreshed=await refreshTransitionNotice(message,!!result.review_required);
+    if(!current())return;
+    if(!refreshed){
+     setMissingTransition(false);
+     setTransitionError(t('原审批已保存，暂时无法读取复核范围。请再次核查。','The original approval was saved. Check again to load the stages that need review.'));
+     return;
+    }
    }
    clearPending(request.operation_id);setError('');
-   if(restoreFocus)queueMicrotask(()=>root?.querySelector<HTMLElement>('[data-transition-next]')?.focus({preventScroll:true}));
+   if(restoreFocus)focusTransitionNotice();
   }catch(e){
    if(!current()||pendingTransition()!==request)return;
    if(e instanceof ApiError&&e.status===404){
@@ -159,17 +192,29 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
   if(link.operation)clearPending(link.operation);
   if(current()&&savedStage()===link){setSavedStage(undefined);setShowSavedStage(false);}
  }
- async function openSavedStage(link:SavedStageLink){
+ async function openSavedStage(link:SavedStageLink,automatic=false){
   if(openingSavedStage()||!current())return false;
   setOpeningSavedStage(true);
   try{
+   const view=link.historical?'historical':automatic?'active':'current';
+   if(link.kind==='approve'&&!link.operation)throw Error(t('找不到原审批编号。','The original approval reference is missing.'));
    p.onArrival(link.historical?{...link,kind:'source'}:link);
    await p.onChild(link.conversation,{project:scope.project_id,owner:owner().conversation_id,run:link.run,
-    node:link.node,historical:link.historical});
+    node:link.node,historical:link.historical,approval:link.kind==='approve'?{operation:link.operation!,view}:undefined});
    clearSavedStage(link);
    return true;
-  }catch{
-   if(current()&&savedStage()===link){p.onArrival(undefined);setShowSavedStage(true);}
+  }catch(error){
+   if(current()&&savedStage()===link){
+    p.onArrival(undefined);
+    const code=error instanceof ApiError?error.code:undefined;
+    if(code==='WORKFLOW_APPROVAL_REVIEW_REQUIRED'||code==='WORKFLOW_APPROVAL_DESTINATION_CHANGED'){
+     setShowSavedStage(false);
+     if(await refreshTransitionNotice(code==='WORKFLOW_APPROVAL_REVIEW_REQUIRED'?approvalReviewNotice():approvalChangedNotice(),true)){
+      clearSavedStage(link);
+      focusTransitionNotice();
+     }
+    }else setShowSavedStage(true);
+   }
    return false;
   }finally{if(current())setOpeningSavedStage(false);}
  }
@@ -179,9 +224,10 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
  }
  function openTransition(record:StageRun,next:RunStage,kind:TransitionKind,previous:string,operation:string){
   const link={run:record.id,node:next.node_id,conversation:next.stage_session_id!,kind,previous,operation,
+   sourceSession:kind==='approve'?stage()?.stage_session_id??undefined:undefined,
    targetName:record.definition.nodes.find(item=>item.id===next.node_id)?.name??next.node_id};
   rememberSavedStage(link,false);
-  return openSavedStage(link);
+  return openSavedStage(link,true);
  }
  function savedStageMessage(link:SavedStageLink){
   const stored=link.kind==='approve'?t('审核已保存','Approval saved'):link.kind==='rework'?t('返工已记录','Rework recorded')
@@ -201,7 +247,10 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
    const selected=selectStage(value,scope.conversation_id,preferred);setRunId(selected.run?.id??'');setPage(selected.page??'');
   }
  }
- async function reload(initial=false){try{const data=await stageApi.list(scope,control.signal);install(data,initial);if(current())setError('');}catch(e){if(current())setError(errorText(e));}finally{if(current())setLoading(false);}}
+ async function reload(initial=false){
+  try{const data=await stageApi.list(scope,control.signal);install(data,initial);if(current())setError('');return true;}
+  catch(e){if(current())setError(errorText(e));return false;}finally{if(current())setLoading(false);}
+ }
  async function loadCatalog(){try{const response=await stageApi.capabilities(control.signal);if(current()){setCatalog(response.capabilities);setCatalogError('');}}catch(e){if(current())setCatalogError(errorText(e));}}
  let catalogWasOpen=false;createEffect(()=>{const open=p.capabilitiesOpen;if(catalogWasOpen&&!open)void loadCatalog();catalogWasOpen=open;});
  let editorOrigin:{button:'new'|'edit';top:number}|undefined;
@@ -336,6 +385,17 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
    return {...old,runs:[next,...old.runs.filter(run=>run.id!==next.id)]};
   });
  }
+ async function recheckInputs(signal:AbortSignal){
+  const basis=run(),selected=stage();
+  if(!basis||!selected)return false;
+  try{
+   const next=await stageApi.run(owner(),basis.id,signal);
+   if(signal.aborted||!current()||runId()!==basis.id||stage()?.stage_session_id!==selected.stage_session_id)return false;
+   update(next);
+   if(error()===selected.input_scope_issue?.message)setError('');
+   return true;
+  }catch{return false;}
+ }
  const polling=createMemo(()=>asking()||busy()==='execute'||!!run()?.stages.some(s=>
   s.status==='running'&&s.execution_state!=='interrupted'||s.dialogue?.some(item=>item.status==='pending')));
  createEffect(()=>{
@@ -363,9 +423,9 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
  }
  // Reuse the exact operation on a retry after a lost response, also after a reload.
  async function mutate<T>(label:string,identity:unknown,write:(op:string,legacy:boolean)=>Promise<T>,success:(v:T,op:string)=>void|Promise<void>,
-  savedOperation?:{key:string;onConflict:()=>void}):Promise<boolean>{
+  savedOperation?:{key:string;onConflict?:()=>void;onFailure?:(message:string)=>void}):Promise<boolean>{
   if(busy()||openingSavedStage()||pendingTransition()||p.archived||sourceWasReplaced()&&label!=='start'&&label!=='define')return false;
-  setBusy(label);setError('');
+  setBusy(label);if(!savedOperation?.onFailure)setError('');
   const key=savedOperation?.key??stageModeKey(owner())+':operation:'+label;
   try{
    const body=JSON.stringify(identity),stored=JSON.parse(localStorage.getItem(key)??'null');
@@ -376,8 +436,12 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
    if(!current())return false;
    localStorage.removeItem(key);await success(result,op);clearPending(op);return true;
   }catch(e){if(current()){
-   if(e instanceof ApiError&&e.status===409){await reload();savedOperation?.onConflict();}
-   if(!pendingTransition())setError(errorText(e));
+   if(e instanceof ApiError&&e.status===409){await reload();savedOperation?.onConflict?.();}
+   if(current()&&!pendingTransition()){
+    const message=errorText(e);
+    if(savedOperation?.onFailure)savedOperation.onFailure(message);
+    else setError(message);
+   }
   }return false;}finally{if(current())setBusy('');}
  }
  function chooseRun(r:StageRun){
@@ -393,28 +457,50 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
   editDefinition({id:'wf-'+operationId(),revision:0,name:from?from.name+' '+t('副本','copy'):'',nodes},from?'edit':'new');
  }
  async function action(name:string,payload:Record<string,unknown>,onReceipt?:(stage:RunStage,op:string)=>void,
-  pending?:{revision:number;onConflict?:()=>void;draftEdit?:string;identity?:Record<string,unknown>}){
+  pending?:{revision:number;onConflict?:()=>void;onFailure?:(message:string)=>void;draftEdit?:string;identity?:Record<string,unknown>}){
   const r=run(),n=node(),origin=stage(),session=origin?.stage_session_id;if(!r||!n)return false;
+  const reopening=name==='revise'&&payload.recheck_stale===true;
+  const transition=name==='approve'||name==='rework'?name:reopening?'revise':undefined;
   // A new attempt owns the stage status immediately, even when it fails quickly.
   if(name==='execute'&&p.arrival)p.onArrival(undefined);
-  const conversation=name==='record_manual_check'?(session??undefined):undefined;
+  const conversation=['record_manual_check','change_original_requirement','reanchor_annotation',
+   'withdraw_carried_annotation','confirm_annotation'].includes(name)?(session??undefined):undefined;
   const revision=pending?.revision??r.revision;
   const footer=name==='approve'?root?.querySelector('.wf-footer'):undefined;
-  const approvalHadFocus=footer?.contains(document.activeElement);
+  const reviewDialog=name==='approve'?root?.querySelector('dialog[open] .wf-source-review'):undefined;
+  const approvalHasFocus=()=>footer?.contains(document.activeElement)||reviewDialog?.contains(document.activeElement);
+  const approvalHadFocus=approvalHasFocus();
   return mutate(name,[r.id,revision,n.id,pending?.identity??payload],(op,legacy)=>
-   (name==='approve'||name==='rework')&&session
-    ?sendTransition(op,r.conversation_id,{kind:name,run_id:r.id,node_id:n.id,stage_session_id:session,expected_revision:revision,payload},legacy,pending?.draftEdit)
+   transition&&session
+    ?sendTransition(op,reopening?session:r.conversation_id,{kind:transition,run_id:r.id,node_id:n.id,stage_session_id:session,expected_revision:revision,payload},legacy,pending?.draftEdit)
     :stageApi.act({...r,revision},n.id,name,payload,op,conversation),async(v,op)=>{
    if(name==='approve'||name==='rework'){
     setCoverageReturn(undefined);
     p.onDirectory(v);
     const next=v.stages.find(s=>s.node_id===v.active_node_id);
     if(next?.stage_session_id&&next.stage_session_id!==scope.conversation_id){
-     if(!await openTransition(v,next,name,n.name,op)&&current()&&name==='approve')update(v);
+     await openTransition(v,next,name,n.name,op);
      return;
     }
+    if(name==='approve'&&!next){
+     try{
+      const request=pendingTransition();
+      if(!request||request.operation_id!==op)throw Error(t('找不到原审批编号。','The original approval reference is missing.'));
+      const result=await readTransition(request);
+      if(!current())return;
+      if(result.target||!result.target_current){
+       if(!await refreshTransitionNotice(result.review_required?approvalReviewNotice():approvalChangedNotice(),true))
+        throw Error(t('原审批已保存，暂时无法读取复核范围。请再次核查。','The original approval was saved. Check again to load the stages that need review.'));
+       if(approvalHadFocus)focusTransitionNotice();
+       return;
+      }
+     }catch(error){
+      if(current())setTransitionError(errorText(error));
+      throw error;
+     }
+    }
     const destination=v.active_node_id??v.stages.at(-1)!.node_id;
-    const focusCompletion=!next&&approvalHadFocus&&(document.activeElement===document.body||footer?.contains(document.activeElement));
+    const focusCompletion=!next&&approvalHadFocus&&(document.activeElement===document.body||approvalHasFocus());
     batch(()=>{
      if(next)p.onArrival({run:v.id,node:next.node_id,conversation:next.stage_session_id??scope.conversation_id,previous:n.name,kind:name});
      update(v);setPage(destination);
@@ -422,13 +508,18 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
     if(!next){
      if(focusCompletion)queueMicrotask(()=>root?.querySelector<HTMLElement>('.wf-completion-message')?.focus({preventScroll:true}));
     }else settleView();
+   }else if(reopening){
+    p.onDirectory(v);
+    const reopened=v.stages.find(s=>s.node_id===v.active_node_id);
+    if(reopened?.stage_session_id)await openTransition(v,reopened,'revise',n.name,op);
    }else{
     update(v);
     const saved=onReceipt&&v.stages.find(s=>s.node_id===n.id&&s.stage_session_id===session);
     if(saved)onReceipt(saved,op);
    }
-  },pending?.onConflict&&conversation?{onConflict:pending.onConflict,
-   key:stageModeKey({...scope,conversation_id:conversation})+':manual:'+JSON.stringify([payload.case_id,payload.action_id])}:undefined);
+  },reopening&&session?{key:stageModeKey({...scope,conversation_id:session})+':review-recheck'}:
+   name==='record_manual_check'&&pending&&conversation?{onConflict:pending.onConflict,onFailure:pending.onFailure,
+    key:stageModeKey({...scope,conversation_id:conversation})+':manual:'+JSON.stringify([payload.case_id,payload.action_id])}:undefined);
  }
  async function supplement(text:string,sourceType:FollowUpType,draftEdit?:string){
   const value=run(),target=stage();
@@ -581,7 +672,7 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
   coverageOpener=opener;
   batch(()=>{setCoverageError('');setCoverageReading(view.reading);setCoverageOverview(view.overview);setCoverage(query);});
  }
- function settleView(options:{row?:string;coverage?:CoverageEntry}={}){
+ function settleView(options:{row?:string;coverage?:CoverageEntry;statusTop?:number}={}){
   const change=++viewChange;
   queueMicrotask(()=>{
    if(!root||!current()||change!==viewChange)return;
@@ -589,6 +680,11 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
    const artifact=root.querySelector('.wf-artifact');
    if(options.coverage)restoreCoverage(options.coverage);
    else if(options.row)artifact?.dispatchEvent(new CustomEvent('workflow-reveal-row',{detail:{id:options.row}}));
+   else if(options.statusTop!==undefined){
+    root.scrollTo({top:options.statusTop,behavior:'instant'});
+    (root.querySelector<HTMLElement>('.wf-heading-status[data-clickable=true]')??root.querySelector<HTMLElement>('.wf-heading h1'))
+     ?.focus({preventScroll:true});
+   }
    else{
     if(!restoreReading())root.scrollTo({top:0,behavior:'instant'});
     root.querySelector<HTMLElement>('.wf-heading h1,.wf-library-head h1,.wf-editor-head h1')?.focus({preventScroll:true});
@@ -604,7 +700,7 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
   try{
    const record=await stageApi.coverageRecord(query,target,request.signal);
    if(!current()||coverage()!==query)return;
-   if(record.historical||historyStage()){
+   if(record.historical||record.stage.coverage_review_required||historyStage()){
     batch(()=>{closeCoverage();setCoverageReturn(source);p.onArrival(undefined);setCoverageReader(record);});
     settleView({row:target.row_id});
     return;
@@ -689,9 +785,50 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
  function selectPage(id:string){
   if(id===page())return;
   rememberReading();
-  batch(()=>{p.onArrival(undefined);setPage(id);setError('');setCoverageReturn(undefined);});
+  batch(()=>{p.onArrival(undefined);setPage(id);setError('');setCoverageReturn(undefined);setInputSourceReturn(undefined);});
   settleView();
  }
+ async function openInputSource(source:StageInputIdentity,number:string,signal:AbortSignal,gapKey?:string){
+  const value=run(),origin=stage(),active=node();
+  if(!value||!origin?.stage_session_id||!active)return false;
+  let fresh:StageRun;
+  try{fresh=await stageApi.run(owner(),value.id,signal);}catch{return false;}
+  if(signal.aborted||!current()||fresh.id!==runId()||fresh.project_id!==scope.project_id||
+     fresh.conversation_id!==owner().conversation_id||fresh.revision<(run()?.revision??0)||page()!==origin.node_id||
+     stage()?.stage_session_id!==origin.stage_session_id)return false;
+  const freshOrigin=fresh.stages.find(item=>item.node_id===origin.node_id);
+  const target=fresh.stages.find(item=>item.node_id===source.node_id);
+  const issue=freshOrigin?.input_scope_issue,ambiguity=issue?.ambiguous_item;
+  const matches=(item:StageInputIdentity)=>item.node_id===source.node_id&&
+   item.stage_session_id===source.stage_session_id&&item.approval_sha256===source.approval_sha256;
+  const definition=fresh.definition.nodes.find(node=>node.id===active.id);
+  const isPlanRequirement=definition?.kind==='design'&&fresh.definition.nodes.some(node=>
+   definition.inputs.includes(node.id)&&(node.kind==='alternatives'||node.kind==='cases')&&node.inputs.includes(source.node_id));
+  const matchesAmbiguity=!gapKey&&(definition?.inputs.includes(source.node_id)||isPlanRequirement)
+   &&ambiguity?.number===number&&ambiguity.sources.some(matches);
+  const matchesGap=active.kind==='delivery'&&!!gapKey&&deliveryTestGaps(issue).some(gap=>
+   gap.kind!=='missing_tests'&&deliveryTestGapKey(gap)===gapKey&&
+    [gap.source,gap.related_test].some(item=>item?.number===number&&matches(item)));
+  if(freshOrigin?.stage_session_id!==origin.stage_session_id||
+     (!matchesAmbiguity&&!matchesGap)||
+     !target||target.status!=='approved'||target.stage_session_id!==source.stage_session_id||
+     target.approval_sha256!==source.approval_sha256||!target.artifact?.items.some(item=>item.id===number))return false;
+  const back={run:value.id,origin:origin.node_id,originSession:origin.stage_session_id,
+   targetSession:source.stage_session_id,top:root?.scrollTop??0};
+  batch(()=>{update(fresh);selectPage(source.node_id);setInputSourceReturn(back);});
+  settleView({row:number});
+  return true;
+ }
+ const inputReturn=()=>{
+  const back=inputSourceReturn(),value=run();
+  if(!value||!back||value.id!==back.run||stage()?.stage_session_id!==back.targetSession||
+     !value.stages.some(item=>item.node_id===back.origin&&item.stage_session_id===back.originSession))return;
+  const origin=value.definition.nodes.find(item=>item.id===back.origin);
+  return origin?{label:t('返回','Back to')+' '+origin.name,open:()=>{
+   selectPage(back.origin);
+   settleView({statusTop:back.top});
+  }}:undefined;
+ };
  function openVersion(id:string){p.onArrival(undefined);void p.onChild(id).catch(e=>{if(current())setError(errorText(e));});}
  function returnToCurrent(){
   const value=run();
@@ -755,8 +892,12 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
    heading.focus({preventScroll:true});p.onArrivalShown(target);
   });
  });
+ createEffect(()=>{
+  const floor=reviewScrollFloor();
+  if(floor&&floor.key!==readingKey())setReviewScrollFloor(undefined);
+ });
  return <main ref={root} class="wf-studio" aria-label={t('工作流','Workflow')} data-view={inLibrary()?'library':'stage'} data-stage-kind={displayedNode()?.kind} data-arrival={arrival()&&historyStage()?'source':arrival()?.kind} onScroll={scheduleReading}>
- <div class="wf-column">
+ <div class="wf-column" style={{'min-block-size':reviewScrollFloor()&&`${reviewScrollFloor()?.height}px`}}>
  <div class="wf-studio-feedback">
   <Show when={showSavedStage()&&savedStage()} fallback={<Show when={awaitingReceipt()} fallback={
    <Show when={transitionNotice()} fallback={<Show when={error()||catalogError()}><div class="wf-error wf-notice">
@@ -821,7 +962,7 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
    </button>
   </div>
  </header>
- <Show when={run()&&!choosing()&&!historyStage()}><WorkflowNavigation run={run()!} page={page()} busy={!!busy()&&busy()!=='execute'} t={t} onSelect={selectPage}/></Show>
+ <Show when={run()&&!choosing()&&!historyStage()}><WorkflowNavigation run={run()!} page={page()} busy={!!busy()&&busy()!=='execute'} t={t} onSelect={selectPage} returnToOrigin={inputReturn()}/></Show>
  </div>
  <WorkflowDialog open={settings()} size="regular" childScroll title={t('内核与连接','Engines and connections')} locale={p.locale} onClose={()=>setSettings(false)}>
   <Show when={settingsVisited()}><WorkflowKernelSettings t={t} request={engineRequest()}/></Show>
@@ -854,7 +995,7 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
   <div class="wf-library-layout">
    <section class="wf-library-choose">
     <label>{t('工作流定义','Workflow definition')}<select value={definition()} onChange={e=>setDefinition(e.currentTarget.value)}><For each={index()?.definitions}>{d=><option value={d.id} selected={d.id===definition()}>{d.name}</option>}</For></select></label>
-    <Show when={(index()?.runs.length??0)>0}><label>{t('已开始的工作流','Existing runs')}<select value={runId()} onChange={e=>{const r=index()?.runs.find(x=>x.id===e.currentTarget.value);if(r)chooseRun(r);}}><For each={index()?.runs}>{r=><option value={r.id} selected={r.id===runId()}>{r.definition.name} · {new Date(r.created_at).toLocaleString()} · {r.stages.filter(s=>s.status==='approved').length}/{r.stages.length}</option>}</For></select></label>
+    <Show when={(index()?.runs.length??0)>0}><label>{t('已开始的工作流','Existing runs')}<select value={runId()} onChange={e=>{const r=index()?.runs.find(x=>x.id===e.currentTarget.value);if(r)chooseRun(r);}}><For each={index()?.runs}>{r=><option value={r.id} selected={r.id===runId()}>{r.definition.name} · {new Date(r.created_at).toLocaleString()} · {r.approval_recheck?.length?t('需复核','Recheck needed'):`${r.stages.filter(s=>s.status==='approved').length}/${r.stages.length}`}</option>}</For></select></label>
       <Show when={run()}><button class="wf-link" type="button" onClick={()=>chooseRun(run()!)}><WorkflowIcon name="history" size={15}/>{t('继续当前工作流','Continue current run')}</button></Show>
     </Show>
    </section>
@@ -892,7 +1033,7 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
     <Show when={!coverageReader()}><button type="button" onClick={returnToCurrent}>{t('返回当前版本','Return to current version')}</button></Show>
    </div>
   </div>
-  <WorkflowStagePage stage={snapshot} node={run()!.definition.nodes.find(n=>n.id===snapshot.node_id)!} run={{...run()!,active_node_id:null}}
+  <WorkflowStagePage stage={snapshot} node={run()!.definition.nodes.find(n=>n.id===snapshot.node_id)!} run={{...run()!,active_node_id:null,approval_recheck:undefined}}
    inputVersions={historyInputs()} catalog={catalog()} busy={true} t={t} onStageVersion={openVersion} observeHistoricalDialogue
    onCoverage={(kind,id,opener)=>openCoverage(snapshot,kind,id,opener)} onManageCapabilities={p.onManageCapabilities}
    improvementReadOnly={p.archived} onImprovementSaved={saved=>installDefinition(saved,true)} onOpenImprovedDefinition={openImprovedDefinition}
@@ -904,7 +1045,7 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
  <div class="wf-announcement" role="status" aria-live="polite" aria-atomic="true"><Show when={arrival()?.kind==='approve'||arrival()?.kind==='rework'}><Show when={arrival()}>{a=>
  <span><WorkflowIcon name={a().kind==='approve'?'check':'history'} size={15}/>{a().previous} {a().kind==='approve'?t('已审核','approved'):t('已记录返工','rework recorded')}</span>}</Show></Show></div>
  <Show when={node()&&stage()?JSON.stringify([runId(),page(),stage()?.stage_session_id]):null} keyed>{_=><WorkflowStagePage run={run()!} stage={stage()!} node={node()!} catalog={catalog()} t={t} completed={run()!.status==='completed'&&page()===run()!.stages.at(-1)?.node_id} busy={!!busy()||awaitingReceipt()||openingSavedStage()||sourceWasReplaced()||p.archived} receiptPending={awaitingReceipt()} executing={busy()==='execute'} sending={sending()} asking={asking()} dialogueReadOnly={sourceWasReplaced()||awaitingReceipt()} actionError={error()} onAsk={p.archived?undefined:ask} onSupplement={p.archived?undefined:supplement} onStageVersion={openVersion} onCoverage={(kind,id,opener)=>openCoverage(stage(),kind,id,opener)} onManageCapabilities={p.onManageCapabilities} onOpenKernelSettings={()=>openSettings(stage()?.config.kernel)} onAction={action} onRef={jump}
- improvementReadOnly={p.archived} onStop={p.archived?undefined:stopExecution} stopSubmitting={stopSubmitting()} onImprovementSaved={saved=>installDefinition(saved,true)} onOpenImprovedDefinition={openImprovedDefinition}/>}</Show>
+ improvementReadOnly={p.archived} onRecheckInputs={recheckInputs} onInputSource={openInputSource} onStop={p.archived?undefined:stopExecution} stopSubmitting={stopSubmitting()} onImprovementSaved={saved=>installDefinition(saved,true)} onOpenImprovedDefinition={openImprovedDefinition}/>}</Show>
  </Show></Show>
  </div></main>;
 }

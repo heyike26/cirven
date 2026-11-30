@@ -12,6 +12,7 @@ MAX_OBSERVATION_BYTES = 1024**2
 MAX_RUN_BYTES = 32 * 1024**2
 MAX_STORE_BYTES = 256 * 1024**2
 FILE_ID = re.compile(r'[0-9a-f]{32}')
+SHA256 = re.compile(r'[0-9a-f]{64}')
 UNSAFE_FILENAME = re.compile(r'[\\/:\x00-\x1f\x7f]')
 
 
@@ -47,12 +48,15 @@ def save_manual_files(db, run_id, files):
     if not contents:
         return records
 
-    added = 0
+    changed = False
     for sha, content in contents.items():
-        if db.execute('INSERT OR IGNORE INTO stage_workflow_manual_files VALUES (?,?,?,?)',
+        # Reattaching the original bytes can restore a damaged copy of the same digest.
+        if db.execute('INSERT INTO stage_workflow_manual_files VALUES (?,?,?,?) '
+                      'ON CONFLICT(run_id,sha256) DO UPDATE SET content=excluded.content,bytes=excluded.bytes '
+                      'WHERE content IS NOT excluded.content OR bytes IS NOT excluded.bytes',
                       (run_id, sha, len(content), content)).rowcount:
-            added += len(content)
-    if added:
+            changed = True
+    if changed:
         run_bytes, store_bytes = db.execute(
             'SELECT sum(CASE WHEN run_id=? THEN bytes ELSE 0 END),sum(bytes) '
             'FROM stage_workflow_manual_files', (run_id,)).fetchone()
@@ -61,10 +65,40 @@ def save_manual_files(db, run_id, files):
     return records
 
 
-def read_manual_file(db, run_id, record):
-    row = db.execute('SELECT content FROM stage_workflow_manual_files WHERE run_id=? AND sha256=?',
-                     (run_id, record['sha256'])).fetchone()
-    content = row[0] if row else b''
-    if len(content) != record['bytes'] or hashlib.sha256(content).hexdigest() != record['sha256']:
+def _verified_content(db, run_id, checksum, size):
+    row = db.execute('SELECT bytes,content FROM stage_workflow_manual_files WHERE run_id=? AND sha256=?',
+                     (run_id, checksum)).fetchone()
+    if (row is None or row[0]!=size or not isinstance(row[1],bytes) or len(row[1])!=size or
+            hashlib.sha256(row[1]).hexdigest()!=checksum):
         raise NotFound('找不到实测回执对应的原文件')
-    return record['name'], content
+    return row[1]
+
+
+def manual_files_intact(db, run_id, files, verified):
+    if not isinstance(files,list) or len(files)>MAX_FILES:
+        return False
+    total = 0
+    for file in files:
+        if not isinstance(file,dict):
+            return False
+        checksum, size = file.get('sha256'),file.get('bytes')
+        if not isinstance(checksum,str) or not SHA256.fullmatch(checksum) or type(size) is not int or size<1:
+            return False
+        total += size
+        if total>MAX_OBSERVATION_BYTES:
+            return False
+        key = checksum,size
+        if key not in verified:
+            try:
+                _verified_content(db,run_id,checksum,size)
+            except NotFound:
+                verified[key] = False
+            else:
+                verified[key] = True
+        if not verified[key]:
+            return False
+    return True
+
+
+def read_manual_file(db, run_id, record):
+    return record['name'], _verified_content(db,run_id,record['sha256'],record['bytes'])

@@ -14,6 +14,7 @@ import json
 import os
 import re
 import tempfile
+from uuid import uuid4
 
 import httpx2
 from mcp import ClientSession, StdioServerParameters
@@ -26,14 +27,22 @@ from packages.domain.native_capabilities import NativeCapabilities
 from packages.domain.store import Conflict, InvalidInput, NotFound
 from packages.dynamic_workflow.kernel_settings import home
 from packages.dynamic_workflow.stage_assertions import (
-    action_digest, pointer_tokens, readback_descriptor_ok, readback_in_window, resolve_case_action, sample_time,
+    action_digest, pointer_tokens, readback_descriptor_ok, readback_identifier, readback_in_window, resolve_case_action, sample_time,
+    MCP_MEASUREMENT_METHOD, MCP_READBACK_QUALIFIERS, connector_measurement_rules, connector_quantity,
+    device_command_tools, transition_descriptor_ok, transition_phase_order, transition_values,
 )
-from packages.dynamic_workflow.stage_workspace import _operation_records, _record, _scope, ledger
+from packages.dynamic_workflow.stage_contracts import DEVICE_TRANSITION_CONTRACT_VERSIONS
+from packages.dynamic_workflow.stage_runtime_json import numeric_result, results_match
+from packages.dynamic_workflow.stage_workspace import _matching_check_dispatch, _operation_records, _record, _scope, ledger
 
 MAX_RESULT = 2 * 1024 * 1024  # accommodates modest image observations
 MAX_DIRECTORY = 256 * 1024
 MAX_ARGUMENTS = 64 * 1024
 MAX_CALLS = 48
+
+
+class _DeviceDispatchBlocked(ValueError):
+    """A known device-policy denial before any tool request is sent."""
 
 
 def _encoded(value, limit):
@@ -186,6 +195,19 @@ def _hardware_observation(plan, fields, has_value, dispatched_at, received_at):
         issue = "invalid_sample_time"
     elif not readback_in_window(readback):
         issue = "outside_dispatch"
+    for name,noun in MCP_READBACK_QUALIFIERS.items():
+        if name not in plan:
+            continue
+        found, observed = _lookup(fields, pointer_tokens(plan[name+"_pointer"]))
+        identifier = observed if readback_identifier(observed) else None
+        readback.update({name:identifier,"expected_"+name:plan[name]})
+        if issue is None:
+            if not found:
+                issue = f"missing_{noun}"
+            elif identifier is None:
+                issue = f"invalid_{noun}"
+            elif identifier != plan[name]:
+                issue = f"wrong_{noun}"
     return readback, issue
 
 
@@ -193,7 +215,10 @@ async def _exchange(ctx, server, tool=None, args=None, *, before_dispatch=None):
     config = _current(ctx, server)
     _reserve(ctx)
     timeout = config["timeout"] / 1000
+    dispatch_denied = None
+
     async def run():
+        nonlocal dispatch_denied
         async with _streams(ctx, config) as streams:
             async with ClientSession(*streams, read_timeout_seconds=timeout) as client:
                 await client.initialize()
@@ -204,7 +229,11 @@ async def _exchange(ctx, server, tool=None, args=None, *, before_dispatch=None):
                     raise ValueError("当前 MCP 没有声明此工具")
                 _current(ctx, server)  # directory pagination can outlive a user revocation
                 if before_dispatch is not None:
-                    before_dispatch()
+                    try:
+                        before_dispatch()
+                    except _DeviceDispatchBlocked as exc:
+                        dispatch_denied = exc
+                        raise
                 observed = await client.call_tool(tool, args, read_timeout_seconds=timeout)
                 received_at = datetime.now(timezone.utc).isoformat()
                 if not isinstance(observed, CallToolResult):
@@ -219,6 +248,8 @@ async def _exchange(ctx, server, tool=None, args=None, *, before_dispatch=None):
     except asyncio.CancelledError:
         raise
     except Exception as exc:
+        if dispatch_denied is not None:
+            raise dispatch_denied from None
         # SDK exception groups may carry output, credentials or transport details.
         # A failed/disconnected call may already have reached the original device.
         raise RuntimeError("连接器没有返回可确认的结果，请先检查原操作记录") from exc
@@ -230,17 +261,41 @@ async def list_connector_tools(ctx, server: str) -> dict:
     return await _exchange(ctx, server)
 
 
+async def run_connector_measurement(ctx, case_id: str, action_id: str) -> dict:
+    cases = ctx.get("approved_by_kind",{}).get("cases",{}).get("items",[])
+    actions = [action for case in cases if case["id"]==case_id for action in case.get("actions",[])
+               if action["id"]==action_id and action["method"]==MCP_MEASUREMENT_METHOD]
+    if ctx.get("kind")!="testing" or len(actions)!=1:
+        raise ValueError("请选择当前测试节点中唯一的已审设备测量动作")
+    action, = actions
+    if not connector_measurement_rules(action) or not readback_descriptor_ok(action):
+        raise ValueError("已审设备测量动作缺少有效读回定义或数值界限")
+    return await call_connector(ctx,action["server"],action["tool"],action["arguments"],
+                                case_id,action["pointer"],measurement_action=action)
+
+
 async def call_connector(ctx, server: str, tool: str, arguments: dict, case_id: str = "",
-                         check_pointer: str = "", expected_json: str = "") -> dict:
+                         check_pointer: str = "", expected_json: str = "", *, measurement_action=None) -> dict:
     if not isinstance(tool, str) or not tool or len(tool) > 256 or not isinstance(arguments, dict):
         raise ValueError("请选择明确的 MCP 工具并提供参数对象")
+    cases = ctx.get("approved_by_kind",{}).get("cases",{}).get("items",[])
+    if (server,tool) in device_command_tools(cases):
+        raise ValueError("已审设备命令只允许由状态转换用例执行，不能单独下发")
     arguments_sha256 = hashlib.sha256(_encoded(arguments, MAX_ARGUMENTS)).hexdigest()
-    comparison = _comparison(ctx, case_id, check_pointer, expected_json)
+    comparison = None if measurement_action else _comparison(ctx, case_id, check_pointer, expected_json)
+    rules = connector_measurement_rules(measurement_action) if measurement_action else []
     identity = {"server": server, "tool": tool, "arguments_sha256": arguments_sha256}
     details = dict(identity)
     kind = "connector_call"
     readback_plan = None
-    if comparison is not None:
+    if rules:
+        tokens = pointer_tokens(check_pointer)
+        readback_plan = measurement_action["hardware_readback"]
+        kind = "check"
+        details.update(action_id=measurement_action["id"], action_sha256=action_digest(measurement_action),
+                       case_id=case_id, method=MCP_MEASUREMENT_METHOD, pointer=check_pointer,
+                       expected_sha256=action_digest(rules))
+    elif comparison is not None:
         tokens, expected = comparison
         action = resolve_case_action(ctx, case_id, method="mcp_response", server=server, tool=tool,
                                      arguments=arguments, pointer=check_pointer, expected_json=expected_json,
@@ -260,6 +315,8 @@ async def call_connector(ctx, server: str, tool: str, arguments: dict, case_id: 
         check_owner(ctx)
         with ledger(ctx["_data_dir"]) as db:
             db.execute("BEGIN IMMEDIATE")
+            if ctx.get("kind")=="testing" and _pending_device_dispatch(db,ctx,details):
+                raise _DeviceDispatchBlocked("此设备命令仍待核对，不能经通用工具下发")
             if any(record.get("status") == "unconfirmed" and all(record.get(k) == v for k, v in identity.items())
                    for record in _operation_records(db, ctx)):
                 raise ValueError("本次执行已有同一项未确认的调用")
@@ -268,7 +325,7 @@ async def call_connector(ctx, server: str, tool: str, arguments: dict, case_id: 
 
     result = await _exchange(ctx, server, tool, arguments, before_dispatch=record_dispatch)
     observed_fields = {"status": "connector_error" if result["is_error"] else "connector_replied"}
-    if comparison is not None:
+    if rules or comparison is not None:
         found, observed = _lookup(result["structured_content"], tokens)
         actual = _digest(observed) if found else None
         readback_fields, issue = {}, None
@@ -279,15 +336,205 @@ async def call_connector(ctx, server: str, tool: str, arguments: dict, case_id: 
                 preview = _encoded(observed, MAX_RESULT).decode()
                 readback["observed_preview"] = preview if len(preview)<=240 else preview[:239]+"…"
             readback_fields["hardware_readback"] = readback
-            if issue:
-                readback_fields["readback_issue"] = issue
-        passed = found and actual == details["expected_sha256"] and not result["is_error"] and issue is None
+        matches = found and actual == details["expected_sha256"]
+        if rules:
+            reading = connector_quantity(observed)
+            checks = [numeric_result(rule,reading,found=found) for rule in rules]
+            readback["numeric_checks"] = checks
+            if reading is not None:
+                readback_fields["measurement_wire"] = observed
+            matches = results_match(rules,checks)
+            if issue is None and result["is_error"]:
+                issue = "connector_error"
+            if issue is None and reading is None:
+                issue = "invalid_numeric_reading"
+        if issue:
+            readback_fields["readback_issue"] = issue
+        passed = matches and not result["is_error"] and issue is None
         observed_fields = {"status": "passed" if passed else "failed", "observed_sha256": actual,
                            "exit_code": 0 if passed else 1, **readback_fields}
     with ledger(ctx["_data_dir"]) as db:
         result["receipt"] = _record(db, ctx, kind, **details, **observed_fields,
                                     config_ref=dispatch["config_ref"], connector_dispatch_id=dispatch["id"])
     return result
+
+
+def _reserve_transition(ctx, key):
+    from packages.dynamic_workflow.stage_tool_server import check_owner
+
+    check_owner(ctx)
+    with ledger(ctx["_data_dir"]) as db:
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("CREATE TABLE IF NOT EXISTS device_transition_attempts(scope TEXT,op TEXT,action TEXT,"
+                   " PRIMARY KEY(scope,op,action))")
+        result = db.execute("INSERT OR IGNORE INTO device_transition_attempts VALUES(?,?,?)",
+                            (_scope(ctx),ctx["operation_id"],key))
+        if not result.rowcount:
+            raise ValueError("本次执行已有此设备转换记录，请核查原操作")
+
+
+async def _transition_read(ctx, action, expected, phase):
+    dispatched_at = None
+
+    def mark_dispatch():
+        nonlocal dispatched_at
+        from packages.dynamic_workflow.stage_tool_server import check_owner
+        check_owner(ctx)
+        with ledger(ctx["_data_dir"]) as db:
+            if _pending_device_dispatch(db,ctx,{"server":action["server"],"tool":action["tool"]}):
+                raise _DeviceDispatchBlocked("待核对的设备命令入口不能作为状态读回")
+        dispatched_at = datetime.now(timezone.utc).isoformat()
+
+    result = await _exchange(ctx,action["server"],action["tool"],action["arguments"],before_dispatch=mark_dispatch)
+    fields = result["structured_content"]
+    found,value = _lookup(fields,pointer_tokens(action["pointer"]))
+    reading,issue = _hardware_observation(action["hardware_readback"],fields,
+        found and value is not None,dispatched_at,result["received_at"])
+    reading.update(expected_sha256=hashlib.sha256(expected.encode()).hexdigest(),
+                   observed_sha256=_digest(value) if found else None)
+    if type(value) in (bool,int,float,str):
+        preview = _encoded(value,MAX_RESULT).decode()
+        reading["observed_preview"] = preview if len(preview)<=240 else preview[:239]+"…"
+    if result["is_error"]:
+        issue = phase+"_read_error"
+    elif issue is None and reading["observed_sha256"]!=reading["expected_sha256"]:
+        issue = phase+"_mismatch"
+    return reading,issue,fields
+
+
+def _pending_device_dispatch(db, ctx, detail):
+    scopes = [_scope(ctx),*ctx.get("prior_device_scopes",[])]
+    rows = db.execute(
+        """SELECT dispatch.scope, dispatch.op, dispatch.record FROM receipts AS dispatch
+        WHERE dispatch.scope IN (SELECT value FROM json_each(?))
+          AND json_extract(dispatch.record,'$.method')='mcp_transition'
+          AND json_extract(dispatch.record,'$.status')='unconfirmed'
+          AND ((json_extract(dispatch.record,'$.case_id')=? AND json_extract(dispatch.record,'$.action_id')=?)
+               OR (json_extract(dispatch.record,'$.server')=? AND json_extract(dispatch.record,'$.tool')=?))
+          AND NOT EXISTS (
+            SELECT 1 FROM receipts AS result WHERE result.scope=dispatch.scope
+              AND json_extract(result.record,'$.status')='passed'
+              AND ((result.op=dispatch.op AND json_extract(result.record,'$.connector_dispatch_id')=dispatch.id)
+                OR (json_extract(result.record,'$.reconciles_operation_id')=dispatch.op
+                    AND json_extract(result.record,'$.reconciles_dispatch_id')=dispatch.id))
+          ) LIMIT 2""",
+        (json.dumps(scopes),detail.get("case_id"),detail.get("action_id"),detail["server"],detail["tool"]))
+    pending = rows.fetchall()
+    if len(pending)>1:
+        raise ValueError("同一设备入口有多笔未确认的命令，请核查原操作")
+    return pending[0] if pending else None
+
+
+async def _reconcile_device_dispatch(ctx, action, expected, detail, pending):
+    origin_scope, original_op, body = pending
+    if origin_scope!=_scope(ctx):
+        raise ValueError("旧审核会话中的原设备命令仍待核对，本会话不能重新下发")
+    original = json.loads(body)
+    token = original.get("transition_request_id")
+    if not isinstance(token,str) or not re.fullmatch("[a-f0-9]{32}",token):
+        raise ValueError("待核对的原命令缺少有效关联号")
+    plan = action["transition"]
+    evidence = {"before":(original.get("transition_evidence") or {}).get("before"),
+                "command":{"request_id":token,"tool":plan["command_tool"],"accepted":None,
+                           "dispatched_at":original["recorded_at"]}}
+    result = {**detail,"recorded_at":datetime.now(timezone.utc).isoformat(),
+              "transition_request_id":token,
+              "arguments_sha256":action_digest({**plan["command_arguments"],plan["request_argument"]:token}),
+              "reconciles_dispatch_id":original["id"],"reconciles_operation_id":original_op,
+              "transition_evidence":evidence}
+    evidence["command"]["arguments_sha256"] = result["arguments_sha256"]
+    if original_op==ctx["operation_id"] or not _matching_check_dispatch(result,body):
+        raise ValueError("待核对的原命令与当前已审用例或连接器配置不一致")
+    reading,issue,fields = await _transition_read(ctx,action,expected,"after")
+    found,applied = _lookup(fields,pointer_tokens(plan["applied_id_pointer"]))
+    reading["applied_id_sha256"] = action_digest(applied) if found else None
+    evidence["after"] = reading
+    if issue is None:
+        if not found or applied!=token:
+            issue = "wrong_applied_id"
+        elif not transition_phase_order(evidence["before"],evidence["command"],reading,reconciled=True):
+            issue = "phase_order"
+    result.pop("recorded_at")
+    result.update(status="failed" if issue else "passed",exit_code=int(bool(issue)))
+    if issue:
+        result["transition_issue"] = issue
+    with ledger(ctx["_data_dir"]) as db:
+        return {"receipt":_record(db,ctx,"check",**result)}
+
+
+async def run_hardware_transition(ctx, case_id: str, action_id: str) -> dict:
+    """Check an existing unconfirmed command, or run one approved transition."""
+    if ctx.get("kind")!="testing" or ctx.get("contract_version") not in DEVICE_TRANSITION_CONTRACT_VERSIONS:
+        raise ValueError("当前工作流测试阶段未启用设备状态转换")
+    choices = [action for case in ctx.get("approved_by_kind",{}).get("cases",{}).get("items",[])
+               if case.get("id")==case_id for action in case.get("actions",[])
+               if action.get("id")==action_id and action.get("method")=="mcp_transition"]
+    if len(choices)!=1 or not transition_descriptor_ok(choices[0]):
+        raise ValueError("未找到唯一有效的已审设备状态转换")
+    action, = choices
+    cases = ctx.get("approved_by_kind",{}).get("cases",{}).get("items",[])
+    if (action["server"],action["tool"]) in device_command_tools(cases):
+        raise ValueError("同一连接器入口不能同时作为命令和状态读回")
+    plan = action["transition"]
+    before_wanted, after_wanted = transition_values(plan["before_expected_json"],action["expected_json"])
+    server = action["server"]
+    _current(ctx,server)
+    reference = ctx["capability_refs"]["mcp"][server]
+    binding = action_digest(action)
+    _reserve_transition(ctx,action_digest([case_id,binding]))
+    token = uuid4().hex
+    arguments = {**plan["command_arguments"],plan["request_argument"]:token}
+    detail = {"case_id":case_id,"action_id":action_id,"action_sha256":binding,"method":"mcp_transition",
+              "server":server,"tool":plan["command_tool"],"arguments_sha256":action_digest(arguments),
+              "read_tool":action["tool"],"read_arguments_sha256":action_digest(action["arguments"]),
+              "pointer":action["pointer"],"expected_sha256":hashlib.sha256(after_wanted.encode()).hexdigest(),
+              "config_ref":reference,"transition_request_id":token}
+    with ledger(ctx["_data_dir"]) as db:
+        pending = _pending_device_dispatch(db,ctx,detail)
+    if pending:
+        return await _reconcile_device_dispatch(ctx,action,after_wanted,detail,pending)
+    dispatch = None
+    before,issue,_ = await _transition_read(ctx,action,before_wanted,"before")
+    evidence = {"before":before}
+
+    def finish(issue):
+        fields = {"transition_evidence":evidence,"status":"failed" if issue else "passed","exit_code":int(bool(issue))}
+        if issue:
+            fields["transition_issue"] = issue
+        if dispatch:
+            fields["connector_dispatch_id"] = dispatch["id"]
+        with ledger(ctx["_data_dir"]) as db:
+            receipt = _record(db,ctx,"check",**detail,**fields)
+        return {"receipt":receipt}
+
+    if issue:
+        return finish(issue)
+
+    def record_command():
+        nonlocal dispatch
+        from packages.dynamic_workflow.stage_tool_server import check_owner
+        check_owner(ctx)
+        with ledger(ctx["_data_dir"]) as db:
+            db.execute("BEGIN IMMEDIATE")
+            if _pending_device_dispatch(db,ctx,detail):
+                raise _DeviceDispatchBlocked("已存在待核对的原命令。本次执行没有下发新命令")
+            dispatch = _record(db,ctx,"check",**detail,status="unconfirmed",transition_evidence={"before":before})
+
+    response = await _exchange(ctx,server,plan["command_tool"],arguments,before_dispatch=record_command)
+    if response["is_error"]:
+        raise RuntimeError("设备命令返回错误，实际效果待核对。本次执行不会再次下发")
+    command = {"tool":plan["command_tool"],"request_id":token,"arguments_sha256":detail["arguments_sha256"],
+               "accepted":True,"dispatched_at":dispatch["recorded_at"],"received_at":response["received_at"]}
+    after,issue,fields = await _transition_read(ctx,action,after_wanted,"after")
+    found,applied = _lookup(fields,pointer_tokens(plan["applied_id_pointer"]))
+    after["applied_id_sha256"] = action_digest(applied) if found else None
+    evidence.update(command=command,after=after)
+    if issue is None:
+        if not found or applied!=token:
+            issue = "wrong_applied_id"
+        elif not transition_phase_order(before,command,after):
+            issue = "phase_order"
+    return finish(issue)
 
 
 def as_tool_result(result):

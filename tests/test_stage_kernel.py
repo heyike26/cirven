@@ -221,11 +221,11 @@ def local_gateway(respond=None):
 
 
 @pytest.mark.parametrize("engine",["opencode","claude-code"])
-@pytest.mark.parametrize("variant",["omitted","duplicate-observation"])
+@pytest.mark.parametrize("variant",["omitted","duplicate-observation","cross-requirement"])
 def test_original_kernels_cannot_approve_an_omitted_acceptance_criterion(client,monkeypatch,engine,variant):
     from copy import deepcopy
     from urllib.parse import urlsplit
-    from test_engineering_stage_contracts import APPROVED, INPUT, add_specialty_actions
+    from test_engineering_stage_contracts import APPROVED, INPUT, add_log_acceptance, add_specialty_actions
     from test_stage_workflow_runs import action, define, node, ok, scope, start
 
     if not settings.bundled(engine):
@@ -236,7 +236,9 @@ def test_original_kernels_cannot_approve_an_omitted_acceptance_criterion(client,
     define(client,owner,[{**node('R'),'kind':'requirements'},{**node('C',['R']),'kind':'cases'}])
     run=start(client,owner)
     requirements=deepcopy(APPROVED["requirements"])
-    requirements["items"][0]["acceptance"].append("首次失败时显示可观察的错误提示")
+    remaining = "OR-2 第 1 条" if variant=="cross-requirement" else "OR-1 第 2 条"
+    if variant!="cross-requirement":
+        requirements["items"][0]["acceptance"].append("首次失败时显示可观察的错误提示")
     service.executor=lambda _: {"artifact":requirements}
     run=ok(action(client,owner,run,'requirements-execute','execute',{'user_input':INPUT}))
     run=ok(action(client,owner,run,'requirements-approve','approve'))
@@ -254,14 +256,16 @@ def test_original_kernels_cannot_approve_an_omitted_acceptance_criterion(client,
             copied["actions"] = [{**original,"id":"observe-error","timeout_seconds":30}]
             copied["acceptance_refs"] = [{"requirement_id":"OR-1","criterion":2,"action_id":"observe-error"}]
             artifact["items"].append(copied)
-        case["acceptance_refs"]=[{"requirement_id":"OR-1","criterion":1,"action_id":"observe"}]
+        add_log_acceptance(case)
+        if variant=="cross-requirement" and not complete:
+            case["acceptance_refs"][1]["action_id"] = "observe"
         if complete:
             prompt = json.dumps(body,ensure_ascii=False)
-            received_feedback.append("OR-1 第 2 条通过标准尚缺验收动作" in prompt and
-                                     (variant!="duplicate-observation" or "TC-2 / observe-error 与 TC-1 / observe" in prompt))
+            received_feedback.append(remaining+"通过标准尚缺验收动作" in prompt and
+                                     (variant=="omitted" or "复用同一观察" in prompt))
             if variant=="duplicate-observation":
                 copied["actions"][0].update(argv=["./controller","--simulate-start-failure"],expected_output="startup error")
-            else:
+            elif variant=="omitted":
                 case["actions"].append({"id":"observe-error","method":"manual_observation",
                                         "instruction":"引发启动失败","expected":"看到可观察的错误提示"})
                 case["acceptance_refs"].append({"requirement_id":"OR-1","criterion":2,"action_id":"observe-error"})
@@ -274,10 +278,15 @@ def test_original_kernels_cannot_approve_an_omitted_acceptance_criterion(client,
         run=ok(action(client,owner,run,'pin-native','configure',{'kernel':engine}))
         skipped=ok(action(client,owner,run,'native-omit','execute'))
         issues = skipped['stages'][-1]['approval_issues']
-        assert "OR-1 第 2 条通过标准尚缺验收动作" in issues
+        assert remaining+"通过标准尚缺验收动作" in issues
         if variant=="duplicate-observation":
             assert any("TC-2 / observe-error" in issue and "TC-1 / observe" in issue for issue in issues)
+        elif variant=="cross-requirement":
+            assert any("OR-1 第 1 条" in issue and "OR-2 第 1 条" in issue and "复用同一观察" in issue
+                       for issue in issues)
         assert action(client,owner,skipped,'native-false-pass','approve').status_code==409
+        with service.store.connect() as db:
+            assert not db.execute("SELECT 1 FROM stage_workflow_operations WHERE operation_id='native-false-pass'").fetchone()
         complete=True
         corrected=ok(action(client,owner,skipped,'native-correct','execute'))
         assert not corrected['stages'][-1]['approval_issues']
@@ -289,10 +298,329 @@ def test_original_kernels_cannot_approve_an_omitted_acceptance_criterion(client,
 
 
 @pytest.mark.parametrize("engine", ["opencode", "claude-code"])
+def test_original_kernel_cannot_cover_grouped_requirements_by_labels(client, monkeypatch, engine):
+    from copy import deepcopy
+    from test_engineering_stage_contracts import INPUT, REQ
+    from test_stage_workflow_runs import action, define, node, ok, scope, start
+
+    if not settings.bundled(engine):
+        pytest.skip("No native workflow kernel installed for this platform")
+    monkeypatch.setattr(kernel,"TIME_LIMIT",45)
+    service = client.app.state.stage_workflows
+    service.executor = kernel.execute_stage
+    owner = scope(client, 'Native source coverage audit')
+    define(client,owner,[{**node('R'),'kind':'requirements'}])
+    run = start(client,owner)
+    repaired = False
+    feedback = []
+
+    def reply(body):
+        artifact = deepcopy(REQ)
+        row = artifact["items"][0]
+        row["source_ur"] = ["UR-001","UR-002"]
+        artifact["items"] = [row]
+        if repaired:
+            feedback.append("合并多条原文" in json.dumps(body,ensure_ascii=False))
+            row["acceptance"].append("启动日志含本次启动记录")
+            row["source_acceptance"] = [{"source_id":"UR-001","criteria":[1]},
+                                        {"source_id":"UR-002","criteria":[2]}]
+        return artifact
+
+    with local_gateway(reply) as (url, _):
+        settings.save_route(service.data_dir,engine,0,dict(endpoint=url+("/v1" if engine=="opencode" else ""),
+            model="cirven-source-criteria-fixture",credential_env="",allow_http=False))
+        run = ok(action(client,owner,run,'pin-native-sources','configure',{'kernel':engine}))
+        run = ok(action(client,owner,run,'native-label-only','execute',{'user_input':INPUT}))
+        assert any("合并多条原文" in issue for issue in run['stages'][0]['approval_issues'])
+        assert action(client,owner,run,'native-label-denied','approve').status_code==409
+        session = run['stages'][0]['stage_session_id']
+        repaired = True
+        run = ok(action(client,owner,run,'native-map-sources','execute'))
+        assert run['stages'][0]['stage_session_id']==session
+        assert ok(action(client,owner,run,'native-map-approved','approve'))['status']=='completed'
+    assert feedback and all(feedback)
+
+
+@pytest.mark.parametrize("engine", ["opencode", "claude-code"])
+def test_original_kernel_cannot_omit_a_registered_requirement_in_revision(client, monkeypatch, engine):
+    from copy import deepcopy
+    from test_engineering_stage_contracts import APPROVED, INPUT
+    from test_stage_workflow_runs import action, define, node, ok, scope, start
+
+    if not settings.bundled(engine):
+        pytest.skip("No native workflow kernel installed for this platform")
+    monkeypatch.setattr(kernel,"TIME_LIMIT",45)
+    service = client.app.state.stage_workflows
+    service.executor = kernel.execute_stage
+    owner = scope(client,'Native retained requirement review')
+    define(client,owner,[{**node('R'),'kind':'requirements'}])
+    run = start(client,owner)
+    original = {**owner,'conversation_id':run['stages'][0]['stage_session_id']}
+    requirement = '导出文件要保留原审核人姓名'
+    attempts = []
+    emit_requirement = True
+
+    def reply(body):
+        attempts.append(json.dumps(body,ensure_ascii=False))
+        artifact = deepcopy(APPROVED['requirements'])
+        if emit_requirement:
+            artifact['items'].append({**artifact['items'][1],'id':'OR-3','source_ur':['UR-A001'],
+                                      'acceptance':['导出文件保留原审核人姓名']})
+        return artifact
+
+    with local_gateway(reply) as (url, _):
+        settings.save_route(service.data_dir,engine,0,dict(endpoint=url+('/v1' if engine=='opencode' else ''),
+            model='cirven-retained-requirement-fixture',credential_env='',allow_http=False))
+        run = ok(action(client,original,run,'pin-native-revision','configure',{'kernel':engine}))
+        run = ok(action(client,original,run,'register-native-source','supplement',
+                        {'text':requirement,'source_type':'requirement'}))
+        run = ok(action(client,original,run,'native-baseline','execute',{'user_input':INPUT}))
+        run = ok(action(client,original,run,'approve-native-baseline','approve'))
+        run = ok(action(client,original,run,'revise-native','revise',{'text':'复核导出格式'},node_id='R'))
+        revised = {**owner,'conversation_id':run['stages'][0]['stage_session_id']}
+        assert revised!=original
+        emit_requirement = False
+        run = ok(action(client,revised,run,'native-revision-omits-source','execute'))
+        assert not run['stages'][0].get('error')
+        assert any('UR-A001' in issue for issue in run['stages'][0]['approval_issues'])
+        assert action(client,revised,run,'approve-native-omission','approve').status_code==409
+        emit_requirement = True
+        run = ok(action(client,revised,run,'native-revision-restores-source','execute'))
+        assert ok(action(client,revised,run,'approve-native-revision','approve'))['status']=='completed'
+    assert len(attempts)>=3 and all(requirement in prompt for prompt in attempts)
+
+
+@pytest.mark.parametrize("engine", ["opencode", "claude-code"])
+def test_original_kernel_cannot_reuse_a_retired_original_requirement_id(client, monkeypatch, engine):
+    from copy import deepcopy
+    from test_engineering_stage_contracts import APPROVED, INPUT, source_urs
+    from test_stage_workflow_runs import action, define, node, ok, scope, start
+
+    if not settings.bundled(engine):
+        pytest.skip("No native workflow kernel installed for this platform")
+    monkeypatch.setattr(kernel,"TIME_LIMIT",45)
+    service = client.app.state.stage_workflows
+    service.executor = kernel.execute_stage
+    owner = scope(client,'Native original requirement identities')
+    define(client,owner,[{**node('R'),'kind':'requirements'}])
+    run = start(client,owner)
+    original = {**owner,'conversation_id':run['stages'][0]['stage_session_id']}
+    expected = source_urs(INPUT)
+    expected['UR-003'] = '导出保留审批人全名'
+    current = expected.copy()
+    received = []
+
+    def reply(body):
+        received.append(json.dumps(body,ensure_ascii=False))
+        row = APPROVED['requirements']['items'][0]
+        return {'summary':'已整理需求','items':[
+            {**deepcopy(row),'id':f'OR-{ident[3:]}','title':text,'source_ur':[ident],'acceptance':[text]}
+            for ident,text in current.items()]}
+
+    with local_gateway(reply) as (url, _):
+        settings.save_route(service.data_dir,engine,0,dict(endpoint=url+('/v1' if engine=='opencode' else ''),
+            model='cirven-original-id-fixture',credential_env='',allow_http=False))
+        run = ok(action(client,original,run,'pin-native-baseline','configure',{'kernel':engine}))
+        run = ok(action(client,original,run,'native-baseline','execute',
+                        {'user_input':{'ur':'\n'.join(expected.values())}}))
+        run = ok(action(client,original,run,'approve-native-baseline','approve'))
+        run = ok(action(client,original,run,'revise-native-ids','revise',{'text':'核对编号'},node_id='R'))
+        revision = {**owner,'conversation_id':run['stages'][0]['stage_session_id']}
+        run = ok(action(client,revision,run,'retire-one','change_original_requirement',{
+            'source_id':'UR-002','before':expected['UR-002'],'after':None,'reason':'改由运维记录处理',
+        }))
+        current = {'UR-001':expected['UR-001'],'UR-002':expected['UR-003']}
+        run = ok(action(client,revision,run,'reused-id','execute'))
+        errors = ' '.join(run['stages'][0]['approval_issues'])
+        assert 'UR-002' in errors and 'UR-003' in errors
+        assert action(client,revision,run,'reject-reuse','approve').status_code==409
+        current = {key:value for key,value in expected.items() if key!='UR-002'}
+        run = ok(action(client,revision,run,'preserved-ids','execute'))
+        assert ok(action(client,revision,run,'approve-preserved','approve'))['status']=='completed'
+    assert len(received)>=3 and all('UR-003' in request for request in received)
+
+
+@pytest.mark.parametrize("engine", ["opencode", "claude-code"])
+def test_original_kernel_requires_matching_criterion_decisions_at_both_approvals(client, monkeypatch, engine):
+    from copy import deepcopy
+    from test_engineering_stage_contracts import INPUT, decision_workflow_fixture
+    from test_stage_workflow_runs import action, define, node, ok, scope, start
+
+    if not settings.bundled(engine):
+        pytest.skip("No native workflow kernel installed for this platform")
+    monkeypatch.setattr(kernel,"TIME_LIMIT",45)
+    store = client.app.state.stage_workflows
+    artifacts = decision_workflow_fixture()
+    owner = scope(client,"Native criterion decisions")
+    nodes = [{**node("R"),"kind":"requirements"},{**node("A",["R"]),"kind":"alternatives"},
+             {**node("C",["R"]),"kind":"cases"},{**node("D",["R","A","C"]),"kind":"design"}]
+    define(client,owner,nodes)
+    run = start(client,owner)
+    store.executor = lambda context: {"artifact":artifacts[context["kind"]]}
+    run = ok(action(client,owner,run,"requirements","execute",{"user_input":INPUT}))
+    run = ok(action(client,owner,run,"approve-requirements","approve"))
+
+    proposal = deepcopy(artifacts["alternatives"])
+    proposal["items"].pop()
+    received = []
+
+    def reply(body):
+        received.append(json.dumps(body,ensure_ascii=False))
+        return proposal
+
+    with local_gateway(reply) as (url, _):
+        settings.save_route(store.data_dir,engine,0,dict(endpoint=url+("/v1" if engine=="opencode" else ""),
+            model="cirven-decision-criteria-fixture",credential_env="",allow_http=False))
+        store.executor = kernel.execute_stage
+        run = ok(action(client,owner,run,"pin-alternatives","configure",{"kernel":engine}))
+        run = ok(action(client,owner,run,"omit-one","execute"))
+        assert any("OR-1 第 2 条" in issue and "三级方案" in issue for issue in run["stages"][1]["approval_issues"])
+        assert action(client,owner,run,"reject-omission","approve").status_code==409
+        proposal = deepcopy(artifacts["alternatives"])
+        candidate_a,_,candidate_c = proposal["items"][0]["candidates"]
+        candidate_c["evaluations"] = {key:value+"！" for key,value in candidate_a["evaluations"].items()}
+        run = ok(action(client,owner,run,"copy-evaluations","execute"))
+        assert any("a、c 的全部评价重复" in issue for issue in run["stages"][1]["approval_issues"])
+        blocked = action(client,owner,run,"reject-copy","approve")
+        assert blocked.status_code==409 and "a、c 的全部评价重复" in blocked.text
+        current = ok(client.get("/api/stage-workflows/runs/"+run["id"],params=owner))
+        assert current["revision"]==run["revision"] and current["active_node_id"]=="A"
+        assert current["stages"][1]["status"]=="review" and "approval_sha256" not in current["stages"][1]
+        with store.store.connect() as db:
+            assert db.execute("SELECT 1 FROM stage_workflow_operations WHERE operation_id='reject-copy'").fetchone() is None
+        proposal = artifacts["alternatives"]
+        run = ok(action(client,owner,run,"complete-criteria","execute"))
+        run = ok(action(client,owner,run,"approve-alternatives","approve"))
+        store.executor = lambda context: {"artifact":artifacts[context["kind"]]}
+        run = ok(action(client,owner,run,"cases","execute"))
+        run = ok(action(client,owner,run,"approve-cases","approve"))
+
+        proposal = deepcopy(artifacts["design"])
+        first,second = (item["behavior_scenarios"] for item in proposal["items"])
+        first[0],second[0] = second[0],first[0]
+        store.executor = kernel.execute_stage
+        run = ok(action(client,owner,run,"pin-design","configure",{"kernel":engine}))
+        run = ok(action(client,owner,run,"swap-scenarios","execute"))
+        assert any("DS-1 / S-3" in issue for issue in run["stages"][3]["approval_issues"])
+        assert action(client,owner,run,"reject-swap","approve").status_code==409
+        proposal = artifacts["design"]
+        run = ok(action(client,owner,run,"use-correct-leaves","execute"))
+        assert ok(action(client,owner,run,"approve-design","approve"))["status"]=="completed"
+    assert any("尚未落实到三级方案" in prompt for prompt in received)
+    assert any("a、c 的全部评价重复" in prompt for prompt in received)
+    assert any("未采用覆盖该标准" in prompt for prompt in received)
+
+
+@pytest.mark.parametrize("engine", ["opencode", "claude-code"])
+def test_native_requirement_plan_needs_a_local_source_review(client, monkeypatch, engine):
+    from test_stage_workflow_runs import REVIEW_UR, action, define, node, ok, scope, source_review_artifact, start
+
+    if not settings.bundled(engine):
+        pytest.skip("No native workflow kernel installed for this platform")
+    monkeypatch.setattr(kernel,"TIME_LIMIT",45)
+    owner = scope(client)
+    define(client,owner,[{**node('R'),'kind':'requirements'}])
+    run = start(client,owner)
+    store = client.app.state.stage_workflows
+    proposal = source_review_artifact()
+    with local_gateway(lambda body:proposal) as (url, _):
+        settings.save_route(store.data_dir,engine,0,dict(endpoint=url+("/v1" if engine=="opencode" else ""),
+            model="cirven-approval-fixture",credential_env="",allow_http=False))
+        store.executor = kernel.execute_stage
+        run = ok(action(client,owner,run,'pin-review-engine','configure',{'kernel':engine}))
+        run = ok(action(client,owner,run,'first-native-plan','execute',{'user_input':{'ur':'\n'.join(REVIEW_UR)}}))
+        stage = run['stages'][0]
+        assert not stage['approval_issues'] and not stage['source_clauses']
+        old_basis = stage['source_review']
+        assert action(client,owner,run,'no-local-review','approve',{}).status_code==409
+        proposal = source_review_artifact(revised=True)
+        run = ok(action(client,owner,run,'revised-native-plan','execute'))
+        assert action(client,owner,run,'stale-local-review','approve',{'source_review':old_basis}).status_code==409
+        basis = run['stages'][0]['source_review']
+        run = ok(action(client,owner,run,'current-local-review','approve',{'source_review':basis}))
+        assert run['status']=='completed'
+        assert run['stages'][0]['source_review_receipt']['basis_sha256']==basis['basis_sha256']
+
+
+@pytest.mark.parametrize("engine", ["opencode", "claude-code"])
+def test_original_kernel_cannot_approve_a_compound_request_with_a_missing_clause(client, monkeypatch, engine):
+    from test_stage_workflow_runs import COMPOUND_PARTS, COMPOUND_UR, action, compound_requirement_artifact, define, node, ok, scope, start
+
+    if not settings.bundled(engine):
+        pytest.skip("No native workflow kernel installed for this platform")
+    monkeypatch.setattr(kernel,"TIME_LIMIT",45)
+    owner = scope(client)
+    define(client,owner,[{**node('R'),'kind':'requirements'}])
+    run = start(client,owner)
+    store = client.app.state.stage_workflows
+    received = []
+    proposal = compound_requirement_artifact('partial-clause')
+
+    def reply(body):
+        received.append(json.dumps(body,ensure_ascii=False))
+        return proposal
+
+    with local_gateway(reply) as (url, _):
+        settings.save_route(store.data_dir,engine,0,dict(endpoint=url+("/v1" if engine=="opencode" else ""),
+            model="cirven-source-clause-fixture",credential_env="",allow_http=False))
+        store.executor = kernel.execute_stage
+        run = ok(action(client,owner,run,'pin-source-engine','configure',{'kernel':engine}))
+        run = ok(action(client,owner,run,'ignore-second-clause','execute',{'user_input':{'ur':COMPOUND_UR}}))
+        assert run['stages'][0]['source_clauses']==COMPOUND_PARTS
+        assert any('缺少通过标准的分项：2' in issue for issue in run['stages'][0]['approval_issues'])
+        assert action(client,owner,run,'reject-second-clause','approve').status_code==409
+        proposal = compound_requirement_artifact('complete-clauses')
+        run = ok(action(client,owner,run,'include-second-clause','execute'))
+        assert ok(action(client,owner,run,'approve-both-clauses','approve'))['status']=='completed'
+    assert len(received)>=2 and all('source_clauses' in payload and '保存启动日志' in payload for payload in received)
+    assert any('缺少通过标准的分项：2' in payload for payload in received)
+
+
+@pytest.mark.parametrize("engine", ["opencode", "claude-code"])
+def test_original_kernel_cannot_approve_a_delivery_with_a_missing_required_file(client, monkeypatch, engine):
+    from packages.dynamic_workflow.stage_contracts import CONTRACT_VERSION
+    from test_stage_workflow_runs import DELIVERY_GUIDE, action, ok, prepare_required_delivery
+
+    if not settings.bundled(engine):
+        pytest.skip("No native workflow kernel installed for this platform")
+    monkeypatch.setattr(kernel,"TIME_LIMIT",45)
+    owner,run,package = prepare_required_delivery(client,CONTRACT_VERSION)
+    store = client.app.state.stage_workflows
+    proposal = None
+    received = []
+
+    def reply(body):
+        received.append(json.dumps(body,ensure_ascii=False))
+        return proposal
+
+    def execute(context):
+        nonlocal proposal
+        proposal = package(context)["artifact"]
+        return kernel.execute_stage(context)
+
+    with local_gateway(reply) as (url, _):
+        settings.save_route(store.data_dir,engine,0,dict(endpoint=url+("/v1" if engine=="opencode" else ""),
+            model="cirven-delivery-path-fixture",credential_env="",allow_http=False))
+        store.executor = execute
+        run = ok(action(client,owner,run,"pin-delivery-engine","configure",{"kernel":engine}))
+        run = ok(action(client,owner,run,"omit-guide","execute"))
+        assert any("缺少必交文件 "+DELIVERY_GUIDE in issue for issue in run["stages"][-1]["approval_issues"])
+        assert action(client,owner,run,"reject-missing-guide","approve").status_code==409
+        run = ok(action(client,owner,run,"ambiguous-package","execute"))
+        assert any("可移植格式下冲突" in issue for issue in run["stages"][-1]["approval_issues"])
+        assert action(client,owner,run,"reject-ambiguous-package","approve").status_code==409
+        run = ok(action(client,owner,run,"complete-package","execute"))
+        assert ok(action(client,owner,run,"approve-complete-delivery","approve"))["status"]=="completed"
+    assert len(received)>=3 and all(DELIVERY_GUIDE in request for request in received)
+    assert any("缺少必交文件" in request for request in received)
+    assert any("可移植格式下冲突" in request for request in received)
+
+
+@pytest.mark.parametrize("engine", ["opencode", "claude-code"])
 def test_specialty_labels_and_incomplete_receipts_cannot_pass_with_native_kernels(client, monkeypatch, engine):
     from copy import deepcopy
     from packages.dynamic_workflow.stage_contracts import CONTRACT_VERSION
-    from test_engineering_stage_contracts import APPROVED, INPUT, add_specialty_actions
+    from test_engineering_stage_contracts import APPROVED, INPUT, add_log_acceptance, add_specialty_actions
     from test_stage_workflow_runs import action, define, node, ok, scope, start
 
     if not settings.bundled(engine):
@@ -320,6 +648,7 @@ def test_specialty_labels_and_incomplete_receipts_cannot_pass_with_native_kernel
             retry_prompts.append(json.dumps(body,ensure_ascii=False))
             case['actions'] = []
             add_specialty_actions(case)
+            add_log_acceptance(case,"specialty-runtime")
         else:
             case['actions'] = [{'id':'file','method':'text_equals','path':'status.txt','expected':'ready'}]
             case['coverage_refs'] = [{'coverage':kind,'action_id':'file'} for kind in case['coverage']]
@@ -410,7 +739,7 @@ def test_native_kernels_get_readback_but_cannot_override_sample_time(tmp_path, m
 
 
 @pytest.mark.parametrize("engine",["opencode","claude-code"])
-@pytest.mark.parametrize("variant",["exact-output","contrast-input","direct-program"])
+@pytest.mark.parametrize("variant",["exact-output","contrast-input","direct-program","stderr-only"])
 def test_native_kernels_receive_and_cannot_override_container_observation(tmp_path,monkeypatch,engine,variant):
     from copy import deepcopy
     from packages.dynamic_workflow.stage_assertions import case_receipt_issues
@@ -419,7 +748,7 @@ def test_native_kernels_receive_and_cannot_override_container_observation(tmp_pa
 
     if os.name!="posix" or not settings.bundled(engine):
         pytest.skip("Requires a native kernel and the test-owned POSIX OCI driver")
-    paired = variant!="exact-output"
+    paired = variant in ("contrast-input","direct-program")
     direct = variant=="direct-program"
     image = "sha256:"+"1"*64
     driver = tmp_path/"docker"
@@ -438,7 +767,8 @@ def test_native_kernels_receive_and_cannot_override_container_observation(tmp_pa
         "            code=subprocess.run(['/bin/sh','-c',boot,label,delay,source,str(pathlib.Path(work)/'run'),path,sha,marker,*args],input=sys.stdin.buffer.read()).returncode\n"
         "        sys.exit(code)\n"
         "    elif '--interactive' not in sys.argv:\n"
-        "        sys.stdout.buffer.write(mode)\n"
+        "        if mode==b'stderr-only': sys.stderr.buffer.write(b'status=ready\\n')\n"
+        "        else: sys.stdout.buffer.write(mode)\n"
         "    elif sys.stdin.buffer.read()==b'BAD\\n' and mode!=b'constant':\n"
         "        print('status=retry'); sys.exit(2)\n"
         "    else:\n"
@@ -478,7 +808,7 @@ def test_native_kernels_receive_and_cannot_override_container_observation(tmp_pa
             return {"_call":(tool,{"case_id":"TC-1","argv":command,"timeout_seconds":15})}
         record, = records
         messages = json.dumps(body.get("messages",[]),ensure_ascii=False)
-        received.append(record["id"] in messages and "output_matches" in messages
+        received.append(record["id"] in messages and "output_matches" in messages and "stderr" in messages
                         and (not paired or "expected_exit_code" in messages))
         artifact = deepcopy(APPROVED["testing"])
         artifact["items"][0].update(status="passed",evidence_refs=[record["id"]],rework=[])
@@ -488,7 +818,8 @@ def test_native_kernels_receive_and_cannot_override_container_observation(tmp_pa
             model="cirven-observation-fixture",credential_env="",allow_http=False))
         for index,actual in enumerate([b"",b"status=ready\n"]):
             ctx = {**base,"operation_id":f"tested-{index}"}
-            observed.write_bytes(b"constant" if paired and index==0 else actual)
+            bad_output = b"constant" if paired else b"stderr-only" if variant=="stderr-only" else b""
+            observed.write_bytes(bad_output if index==0 else actual)
             result = kernel.execute_stage(ctx)
             record, = result["verified_evidence"]
             assert record["exit_code"]==0
@@ -497,9 +828,12 @@ def test_native_kernels_receive_and_cannot_override_container_observation(tmp_pa
                 assert record["control"]["exit_code"]==(2 if actual else 0)
             else:
                 assert record["output_matches"]==bool(actual)
+            if variant=="stderr-only":
+                assert record["stderr"]["matches"]==bool(actual)
             if direct:
                 assert record.get("subject")== (identity if actual else None)
-            assert bool(case_receipt_issues(result["artifact"],base["approved_by_kind"],[record]))!=bool(actual)
+            assert bool(case_receipt_issues(result["artifact"],base["approved_by_kind"],[record],
+                                            require_streams=True))!=bool(actual)
     assert len(received)>=2 and all(received)
     assert any(tool in row["tools"] for row in seen)
 

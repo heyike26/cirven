@@ -4,8 +4,9 @@ const identifier=(value:unknown)=>typeof value==='string'&&/^[a-zA-Z0-9_-]{1,100
 const session=(value:unknown)=>typeof value==='string'&&/^(native|original|discovery):[a-f0-9]{64}$/.test(value);
 const revision=(value:unknown)=>typeof value==='number'&&Number.isSafeInteger(value)&&value>=1;
 export const stageDraftSettledEvent='cirven-stage-draft-settled';
-export type StageDraftSettled={key:string;field:'rework'|'followUp';edit:string};
-type SubmittedDraft={field:'rework';reason:unknown;target:unknown}|{field:'followUp';text:unknown;sourceType:unknown};
+export type StageDraftSettled={key:string;field:'rework'|'followUp'|'sourceReview'|'followUpReview';edit:string};
+type SubmittedDraft={field:'rework';reason:unknown;target:unknown}|{field:'followUp';text:unknown;sourceType:unknown}|
+ {field:'sourceReview';basis:unknown;ids:unknown;clauseIds?:unknown}|{field:'followUpReview';basis:unknown;ids:unknown};
 
 export function readPendingTransition(key:string):PendingTransition|undefined{
  try{
@@ -47,7 +48,12 @@ export function settleStageDraft(key:string,submitted:SubmittedDraft,edit?:strin
   const {field}=submitted;
   const editField=`${field}Edit`;
   if(!draft||draft[editField]!==edit)return;
-  const matches=submitted.field==='rework'
+  const reviewIds=submitted.field==='sourceReview'?draft.sourceReview?.source_ids:draft.followUpReview?.follow_up_ids;
+  const matches=submitted.field==='sourceReview'||submitted.field==='followUpReview'
+   ?draft[field]?.basis_sha256===submitted.basis&&Array.isArray(reviewIds)&&Array.isArray(submitted.ids)&&
+    JSON.stringify([...reviewIds].sort())===JSON.stringify([...submitted.ids].sort())&&
+    (submitted.field!=='sourceReview'||JSON.stringify(draft.sourceReview?.clause_ids)===JSON.stringify(submitted.clauseIds))
+   :submitted.field==='rework'
    ?typeof draft.rework?.reason==='string'&&draft.rework.reason.trim()===submitted.reason&&
     (draft.rework.target===undefined||draft.rework.target===submitted.target)
    :typeof draft.followUp==='string'&&draft.followUp.trim()===submitted.text&&
@@ -62,8 +68,18 @@ export function settleStageDraft(key:string,submitted:SubmittedDraft,edit?:strin
 
 export function settleTransitionDraft(owner:Scope,request:PendingTransition){
  const plan=request.plan;
- if(plan.kind!=='rework'&&plan.kind!=='revise')return;
+ if(plan.kind==='start'||plan.kind==='revise'&&plan.payload.recheck_stale===true)return;
  const key=draftKey({...owner,id:plan.run_id},plan.node_id,plan.stage_session_id);
+ if(plan.kind==='approve'){
+  const source=plan.payload.source_review;
+  if(source&&typeof source==='object'&&'basis_sha256' in source&&'source_ids' in source)
+   settleStageDraft(key,{field:'sourceReview',basis:source.basis_sha256,ids:source.source_ids,
+    clauseIds:'clause_ids' in source?source.clause_ids:undefined},request.draft_edit);
+  const followUp=plan.payload.follow_up_review;
+  if(followUp&&typeof followUp==='object'&&'basis_sha256' in followUp&&'follow_up_ids' in followUp)
+   settleStageDraft(key,{field:'followUpReview',basis:followUp.basis_sha256,ids:followUp.follow_up_ids},request.draft_edit);
+  return;
+ }
  const submitted:SubmittedDraft=plan.kind==='rework'
   ?{field:'rework',reason:plan.payload.reason,target:plan.payload.target_node_id}
   :{field:'followUp',text:plan.payload.text,sourceType:plan.payload.source_type};
@@ -71,7 +87,8 @@ export function settleTransitionDraft(owner:Scope,request:PendingTransition){
 }
 
 export function clearTransitionRetryKey(project_id:string,request:PendingTransition){
- const suffix=request.plan.kind==='revise'?':revise':':operation:'+request.plan.kind;
+ const plan=request.plan;
+ const suffix=plan.kind==='revise'?(plan.payload.recheck_stale===true?':review-recheck':':revise'):':operation:'+plan.kind;
  const key=stageModeKey({project_id,conversation_id:request.request_conversation_id})+suffix;
  try{
   if(JSON.parse(localStorage.getItem(key)??'null')?.id===request.operation_id)localStorage.removeItem(key);
