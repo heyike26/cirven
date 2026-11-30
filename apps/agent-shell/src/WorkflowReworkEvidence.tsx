@@ -1,9 +1,10 @@
+import {RuntimeFileEvidence} from "./StageArtifact";
 import {createEffect,createSignal,For,onCleanup,Show,untrack} from 'solid-js';
 import WorkflowDialog from './WorkflowDialog';
 import {ObservationFiles} from './WorkflowManualFiles';
 import {TestBenchDetails} from './WorkflowTestBench';
 import {WorkflowIcon} from './WorkflowIcon';
-import WorkflowHardwareReadback from './WorkflowHardwareReadback';
+import WorkflowHardwareReadback,{WorkflowDeviceTransition} from './WorkflowHardwareReadback';
 import {stageApi,type ReworkEvidence,type RunStage,type StageRun} from './stage-workflows';
 
 export default function WorkflowReworkEvidence(p:{
@@ -60,16 +61,27 @@ export default function WorkflowReworkEvidence(p:{
            <Show when={item.subject}>{subject=><div><dt>{p.t('已核对程序','Verified program')}</dt>
             <dd><code>{subject().path}</code><br/><small><code>{subject().sha256}</code></small></dd></div>}</Show>
            <Show when={item.server}>{server=><div><dt>{p.t('连接器','Connector')}</dt><dd>{[server(),item.tool].filter(Boolean).join(' / ')}</dd></div>}</Show>
+           <Show when={item.transition_evidence}>{value=><div>
+            <dt>{p.t('设备状态转换','Device transition')}</dt>
+            <dd><WorkflowDeviceTransition value={value()} issue={item.transition_issue} status={item.status} t={p.t}/></dd>
+           </div>}</Show>
            <Show when={item.hardware_readback}>{value=><div>
             <WorkflowHardwareReadback value={value()} issue={item.readback_issue} t={p.t}/>
            </div>}</Show>
            <Show when={item.exit_code!==undefined}><div><dt>{p.t('退出码','Exit code')}</dt><dd>{item.exit_code}</dd></div></Show>
+           <Show when={item.output_files}>{files=><div>
+            <dt>{p.t('正常运行生成文件','Files from normal execution')}</dt>
+            <dd><RuntimeFileEvidence files={files()} matches={item.output_files_match} t={p.t}/></dd>
+           </div>}</Show>
            <Show when={item.control}>{control=><div>
             <dt>{p.t('对照输入','Contrast input')}</dt><dd>
-             <strong>{!control().limit&&control().output_matches&&control().exit_code===control().expected_exit_code
+             <strong>{!control().limit&&control().output_matches&&control().output_files_match!==false&&control().exit_code===control().expected_exit_code
               ?p.t('符合预期','Matches expectation'):p.t('与预期不符','Result differs')}</strong>
              <p>{p.t('实际退出码','Actual exit code')} {control().exit_code} · {p.t('预期','Expected')} {control().expected_exit_code}</p>
              <Show when={control().output_preview}><pre class="wf-execution-output">{control().output_preview}</pre></Show>
+             <Show when={control().output_files}>{files=>
+              <RuntimeFileEvidence files={files()} matches={control().output_files_match} t={p.t}/>
+             }</Show>
              <Show when={control().output_truncated||control().output_preview_partial}>
               <small>{p.t('当前显示部分输出。','Showing partial output.')}</small>
              </Show>

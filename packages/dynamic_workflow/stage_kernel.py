@@ -1,29 +1,80 @@
 """Run a single stage in an explicit native kernel with only the node's granted tools."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
+import logging
+import math
 import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 
+from packages.domain.tasks import digest
 from packages.dynamic_workflow import kernel_settings as settings
 from packages.dynamic_workflow import stage_workspace as workspace
-from packages.dynamic_workflow.stage_assertions import count_complete_design_items, count_passing_cases
-from packages.dynamic_workflow.stage_contracts import CONTRACT_VERSION, TRACE_CONTRACT_VERSIONS, build_stage_prompt
+from packages.dynamic_workflow.stage_assertions import count_complete_design_items, testing_progress
+from packages.dynamic_workflow.stage_contracts import (
+    BUILD_INPUT_CONTRACT_VERSIONS, CONTRACT_VERSION,
+    STREAM_CONTRACT_VERSIONS, TRACE_CONTRACT_VERSIONS, build_stage_prompt,
+)
 
 OUTPUT_LIMIT=6*1024**2
 TIME_LIMIT=600
 TOOL_TURNS=256
 READ_ONLY_TURNS=16
+KERNEL_JSON_CONTRACT="strict-json-v1"
 ENTRY=Path(__file__).with_name("stage_tool_server.py")
+logger = logging.getLogger(__name__)
 
 class TerminationUnconfirmed(Exception):
     """The local process tree could not be confirmed stopped."""
+
+
+def _remove_windows_session(directory):
+    # Python 3.10's TemporaryDirectory can recurse while a directory is locked.
+    # Use plain rmtree and preserve the kernel result if cleanup remains blocked.
+    for delay in (0, .05, .15, .30):
+        if delay:
+            time.sleep(delay)
+        try:
+            info = directory.lstat()
+            if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                logger.warning("Workflow session cleanup skipped a reparse point (%s)", directory.name)
+                return
+            shutil.rmtree(directory)
+        except FileNotFoundError as exc:
+            if not os.path.lexists(directory):
+                return
+            failure = exc
+        except PermissionError as exc:
+            failure = exc
+        except (OSError, RecursionError) as exc:
+            failure = exc
+            break
+        else:
+            return
+    logger.warning("Workflow session cleanup deferred (%s, %s, winerror=%s)",
+                   directory.name, type(failure).__name__, getattr(failure, "winerror", None))
+
+
+@contextmanager
+def _session_directory(scratch):
+    if os.name != "nt":
+        with tempfile.TemporaryDirectory(dir=scratch) as name:
+            yield Path(name)
+        return
+    directory = Path(tempfile.mkdtemp(dir=scratch))
+    try:
+        yield directory
+    finally:
+        _remove_windows_session(directory)
 
 
 def _environment(directory):
@@ -67,7 +118,9 @@ def _command(engine,binary,route,directory,env,tool_names,policy):
          "provider":{"cirven":{"npm":"@ai-sdk/openai-compatible","name":"Cirven",
                     "options":{"baseURL":route["endpoint"],"apiKey":"{env:CIRVEN_NODE_TOKEN}","timeout":120000},
                     "models":{model:{"tool_call":bool(tool_names),"limit":{"context":131072,"output":16384}}}}},
-         "agent":{"workflow":{"mode":"primary","model":"cirven/"+model,"temperature":0,"permission":permissions,"steps":turns}},
+         # Cirven names the stage. The ephemeral CLI session does not need a model-generated title.
+         "agent":{"title":{"disable":True},
+                  "workflow":{"mode":"primary","model":"cirven/"+model,"temperature":0,"permission":permissions,"steps":turns}},
          "mcp":{"cirven":{"type":"local","command":broker,"enabled":True}} if tool_names else {}}
     config.write_text(json.dumps(cfg),encoding="utf-8")
     env.update(OPENCODE_CONFIG=str(config),CIRVEN_NODE_TOKEN=route["secret"] or "local-no-key")
@@ -90,21 +143,60 @@ def _stop(process):
     process.wait(timeout=5)
 
 
+class KernelResultFormatError(ValueError):
+    """The engine returned a malformed result or one the host cannot safely represent."""
+
+
+def _unique_json_object(pairs):
+    fields = dict(pairs)
+    if len(fields)!=len(pairs):
+        raise KernelResultFormatError("内核结果含重复 JSON 字段，请重新执行本步")
+    return fields
+
+
+def _unsupported_json_number(_):
+    raise KernelResultFormatError("内核结果含无法表示的 JSON 数值，请重新执行本步")
+
+
+def _finite_json_float(raw):
+    value = float(raw)
+    if not math.isfinite(value) or (value==0 and any(c in "123456789" for c in raw.lower().split("e",1)[0])):
+        _unsupported_json_number(raw)
+    return value
+
+
+def _kernel_json_object(text):
+    value = json.loads(text,object_pairs_hook=_unique_json_object,parse_constant=_unsupported_json_number,
+                       parse_float=_finite_json_float)
+    if not isinstance(value,dict):
+        raise ValueError("JSON object required")
+    try:
+        # Ensure decoded names and values can be persisted with the host's UTF-8 encoder.
+        json.dumps(value,ensure_ascii=False,allow_nan=False).encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise KernelResultFormatError("内核结果含无效的 Unicode 字符，请重新执行本步") from exc
+    return value
+
+
 def _model_text(engine,output):
     try:
         if engine=="claude-code":
-            result=json.loads(output)
-            if result.get("is_error") or result.get("subtype")!="success":raise ValueError()
-            return result["result"]
+            result=_kernel_json_object(output)
+            answer=result["result"]
+            if (result.get("is_error") or result.get("subtype")!="success" or not isinstance(answer,str)):
+                raise ValueError()
+            return answer
         chunks=[]
-        for line in output.splitlines():
+        for line in output.split("\n"):
             if not line.strip():continue
-            event=json.loads(line)
+            event=_kernel_json_object(line)
             if event["type"]=="error":raise ValueError()
             if event["type"]=="text":chunks.append(event["part"]["text"])
         if not chunks:raise ValueError()
         return "".join(chunks)
-    except (ValueError,KeyError,TypeError) as err:
+    except KernelResultFormatError:
+        raise
+    except (ValueError,KeyError,TypeError,RecursionError) as err:
         raise ValueError("内核没有返回可读取的成功结果，请检查模型路由和服务状态") from err
 
 
@@ -128,8 +220,25 @@ def _launch(context,prompt,*,delegate=False,read_only=False):
     selected=[] if delegate or read_only else list(context["capabilities"]["tools"])
     if "delegate" in selected and context["max_subagents"]<=0:selected.remove("delegate")
     if "run_check" in selected and os.environ.get("CIRVEN_WORKFLOW_CONTAINER_EXE") and os.environ.get("CIRVEN_WORKFLOW_CONTAINER_IMAGE"):selected.append("run_suite")
+    browser = network_browser = None
+    if "run_check" in selected and context.get("kind") == "testing":
+        from packages.dynamic_workflow.stage_browser_observation import configured_browser
+        browser = configured_browser()
+        network_browser = configured_browser("browser_offline")
+        if browser or network_browser:
+            selected.append("run_browser_display")
     if "workspace_write" in selected and context.get("kind")=="development":selected.append("complete_design_item")
-    if not delegate and not read_only and context["capabilities"]["mcp"]:selected+=["list_connector_tools","call_connector"]
+    if not delegate and not read_only and context["capabilities"]["mcp"]:
+        selected+=["list_connector_tools","call_connector"]
+        if context.get("kind")=="testing":
+            methods = {action.get("method")
+                       for case in context.get("approved_by_kind",{}).get("cases",{}).get("items",[])
+                       for action in case.get("actions",[])
+                       if action.get("server") in context["capabilities"]["mcp"]}
+            if "mcp_transition" in methods:
+                selected.append("run_hardware_transition")
+            if "mcp_measurement" in methods:
+                selected.append("run_connector_measurement")
     scratch=settings.home(root)/"sessions"
     scratch.mkdir(parents=True,exist_ok=True,mode=0o700)
     progress=context.get("_progress")
@@ -139,22 +248,34 @@ def _launch(context,prompt,*,delegate=False,read_only=False):
     cases=approved.get("cases",{}).get("items",[]) if kind=="testing" else []
     design_ids={row["id"] for row in designs}
     total=len(design_ids) or len(cases)
+    version=context.get("contract_version")
+    file_checks=workspace.development_file_checks_for_operation(context) if designs else {}
     stop_requested=context.get("_stop_requested")
-    with tempfile.TemporaryDirectory(dir=scratch) as name:
-        directory=Path(name)
+    with _session_directory(scratch) as directory:
         env=_environment(directory)
         policy=directory/"node.json"
         tool_limit=policy.with_suffix(".limit")
-        body={k:v for k,v in context.items() if k in ("project_id","run_id","stage_session_id","operation_id","kernel","_owner","_database",
+        body={k:v for k,v in context.items() if k in ("project_id","run_id","stage_session_id","operation_id","kernel","kind","_owner","_database",
             "capabilities","max_subagents","approved_evidence","approved_subjects","approved_by_kind","policy_pin","capability_refs",
-            "contract_version","require_runtime_target")}
+            "contract_version","require_runtime_target","prior_device_scopes","retained_runtime_paths")}
+        if "complete_design_item" in selected:
+            body["_development_file_checks"] = file_checks
         if designs:
             body["prior_file_ids"] = [row["id"] for row in context.get("prior_evidence", []) if row.get("kind")=="file"]
+            if context.get("contract_version") in BUILD_INPUT_CONTRACT_VERSIONS:
+                body["prior_build_ids"] = [row["id"] for row in context.get("prior_evidence", []) if row.get("kind")=="build"]
         body.update(_data_dir=str(root),tool_names=selected)
         policy.write_text(json.dumps(body,ensure_ascii=False),encoding="utf-8")
         if route["credential_env"] and "delegate" in selected:env[route["credential_env"]]=route["secret"]
         if "run_suite" in selected or "build_artifacts" in selected:
             env.update({k:os.environ[k] for k in ("CIRVEN_WORKFLOW_CONTAINER_EXE","CIRVEN_WORKFLOW_CONTAINER_IMAGE") if k in os.environ})
+        if "run_browser_display" in selected:
+            if browser:
+                env["CIRVEN_WORKFLOW_BROWSER_EXE"] = str(browser)
+            if network_browser:
+                env["CIRVEN_WORKFLOW_NETWORK_BROWSER_EXE"] = str(network_browser)
+            env["CIRVEN_WORKFLOW_BROWSER_SCRATCH"] = os.environ.get(
+                "CIRVEN_WORKFLOW_BROWSER_SCRATCH") or tempfile.gettempdir()
         args=_command(engine,binary,route,directory,env,selected,policy)
         cwd=directory/"work"
         cwd.mkdir()
@@ -166,6 +287,46 @@ def _launch(context,prompt,*,delegate=False,read_only=False):
             deadline=time.monotonic()+TIME_LIMIT
             next_stop_check=0
             count=None
+            last_progress=None
+            next_test_probe=0
+
+            def report_progress(*, final=False):
+                nonlocal count, last_progress, next_test_probe
+                if not progress or not total:
+                    return
+                if not cases and not selected and count is not None:
+                    return
+                receipts=workspace.operation_receipts(context)
+                tick=time.monotonic()
+                if count==len(receipts) and not (cases and (final or tick>=next_test_probe)):
+                    return
+                count=len(receipts)
+                all_records=[*context.get("prior_evidence",[]),*receipts]
+                visible=lambda:workspace.file_list(context)
+                if design_ids:
+                    def outputs_valid(evidence, ident):
+                        return not workspace.development_file_issues(root,evidence,ident,file_checks.get(ident,()))
+                    completed=count_complete_design_items(designs,all_records,context.get("approved_evidence",[]),
+                        require_design_output=version in TRACE_CONTRACT_VERSIONS,
+                        exact_build_inputs=version in BUILD_INPUT_CONTRACT_VERSIONS,visible=visible,
+                        outputs_valid=outputs_valid if file_checks else None)
+                    message=f"已核对 {completed} / {total} 个设计项 · {count} 次工具操作"
+                else:
+                    next_test_probe=tick+1
+                    verified=workspace.testing_progress_records(context,cases,receipts)
+                    summary=testing_progress(cases,verified,context.get("approved_evidence",[]),
+                        visible,context.get("approved_subjects"),require_streams=version in STREAM_CONTRACT_VERSIONS)
+                    completed=summary.completed_cases
+                    message=(f"已通过 {completed} / {total} 个用例 · "
+                             f"{summary.passed_actions} / {summary.total_actions} 个动作")
+                    if summary.pending:
+                        names="、".join(name[:90] for name in summary.pending[:2])
+                        message+=f" · 待通过 {len(summary.pending)} 个动作（{names}）"
+                latest=(completed,total,message)
+                if latest!=last_progress:
+                    progress(*latest)
+                    last_progress=latest
+
             try:
                 while process.poll() is None:
                     tick=time.monotonic()
@@ -175,20 +336,7 @@ def _launch(context,prompt,*,delegate=False,read_only=False):
                     _check_tool_limit(tool_limit)
                     if tick>deadline or max(os.fstat(f.fileno()).st_size for f in (stdout,stderr))>OUTPUT_LIMIT:
                         raise ValueError("内核运行超时或输出超限，请核对本次已记录的操作")
-                    if progress and total and (selected or count is None):
-                        receipts=workspace.operation_receipts(context)
-                        if count!=len(receipts):
-                            count=len(receipts)
-                            all_records=[*context.get("prior_evidence",[]),*receipts]
-                            if design_ids:
-                                completed=count_complete_design_items(designs,all_records,context.get("approved_evidence",[]),
-                                    require_design_output=context.get("contract_version") in TRACE_CONTRACT_VERSIONS)
-                            else:
-                                completed=count_passing_cases(cases,all_records,context.get("approved_evidence",[]),
-                                                              lambda:workspace.file_list(context),context.get("approved_subjects"))
-                            message = (f"已登记 {completed} / {total} 个设计项 · {count} 次工具操作" if design_ids
-                                       else f"已记录 {count} 次工具操作")
-                            progress(completed,total,message)
+                    report_progress()
                     time.sleep(.25)
             finally:
                 if process.poll() is None:
@@ -197,6 +345,7 @@ def _launch(context,prompt,*,delegate=False,read_only=False):
             _check_tool_limit(tool_limit)
             if process.returncode:raise ValueError(f"内核退出（{process.returncode}），请检查版本、连接和模型配置")
             if os.fstat(stdout.fileno()).st_size>OUTPUT_LIMIT:raise ValueError("内核输出超过上限")
+            report_progress(final=True)
             stdout.seek(0)
             return _model_text(engine,stdout.read().decode("utf-8"))
 
@@ -210,11 +359,92 @@ def prepare_stage_prompt(context):
     inputs={k:context.get(k) for k in ("instructions","user_input","prior_artifact","rework_request")}
     if context.get("approval_feedback"):
         inputs["approval_feedback"]=context["approval_feedback"]
+    if context.get("kind") == "testing" and any(
+            action.get("method") == "browser_display"
+            for case in context.get("approved_by_kind", {}).get("cases", {}).get("items", [])
+            for action in case.get("actions", [])):
+        inputs["instructions"] = ((inputs["instructions"] or "") +
+            "\n浏览器显示动作必须通过 run_browser_display(case_id, action_id) 执行，"
+            "工具未配置或未返回通过回执时保留待验。")
+    if context.get("source_display_targets"):
+        from packages.dynamic_workflow.stage_browser_observation import network_browser_available
+
+        inputs["source_display_targets"] = context["source_display_targets"]
+        network_instruction = (
+            "明确要求单文件页面在浏览器离线或恢复在线后变更显示时，可给 browser_display 指定 transition 为 browser_offline 或 browser_online。"
+            if network_browser_available() else
+            "动态浏览器观察环境尚未配置或验证。浏览器离线与恢复在线须使用原工况下的人工观察。"
+        )
+        inputs["instructions"] = ((inputs["instructions"] or "") +
+            "\n逐条检验 source_display_targets，并把动作关联到所列 OR 的通过标准。"
+            "人工观察的操作须打开或观察指定页面，预期明确原显示内容和显示或不显示。"
+            + network_instruction +
+            "其他触发条件使用人工实测，在同一动作中首先写明原条件，接逗号后写打开指定页面。"
+            "单文件静态页面使用 browser_display，提供已审 HTML 路径、page、expected 和 expected_visible。"
+            "自动观察的页面主区域须使用 main[data-cirven-page] 标出页面标识。"
+            "容器标准输出不能用于证明页面显示。"
+        )
+    if context.get("source_output_targets"):
+        inputs["source_output_targets"] = context["source_output_targets"]
+        inputs["instructions"] = ((inputs["instructions"] or "")+
+            "\n为 source_output_targets 中每条标准关联核对指定文件的动作。使用文件动作路径、"
+            "容器输出文件声明，或在人工动作的实际操作与预期中明确同一文件。")
+        if any("expected_text" in target for target in context["source_output_targets"]):
+            inputs["instructions"] += (" expected_text 为原文精确正文。使用 text_equals 或其 UTF-8 摘要的"
+                                       " sha256_equals，也可声明容器正常输出的同一摘要。")
+        if any(target.get("expected_absent") for target in context["source_output_targets"]):
+            inputs["instructions"] += (" expected_absent 表示执行结束时指定文件不得存在。使用实际容器动作，"
+                                       "正常输入进入原工况，output_files 中该路径的 normal_sha256 为 null。")
+        if any(target.get("absence_window")=="continuous" for target in context["source_output_targets"]):
+            inputs["instructions"] += (" absence_window 为 continuous 时，此路径的输出记录还须设置"
+                                       " normal_absence 为 continuous，并保证运行期间能连续核查目录归属。")
+        if any(target.get("source_trigger") for target in context["source_output_targets"]):
+            inputs["instructions"] += (" 对 source_trigger，在用例的 preconditions 单独写一行「触发条件：原文条件」。"
+                                       "不同触发条件分开用例。实际触发后取文件证据，使用带对照输入的容器动作，"
+                                       "或在人工动作指令开头保留同一条件并说明实际操作。"
+                                       "执行前已经存在的静态文件不能作为触发后的证据。")
+        if any(target.get("source_branch")=="otherwise" for target in context["source_output_targets"]):
+            inputs["instructions"] += (" source_branch 为 otherwise 的目标须独立验收。前置条件写「触发条件：否则（对应条件：原条件）」。"
+                                       "对应条件沿用 source_trigger。人工检查的同一句也写「否则…（对应条件：原条件）」。"
+                                       "容器正常输入走原条件未成立的路径，核对这个分支应产生的文件。")
+        if any(target.get("argv_contrast") for target in context["source_output_targets"]):
+            inputs["instructions"] += (" 对 argv_contrast 必须使用容器动作，position 从可执行文件后的第一个参数计为 1。"
+                                       "正常 argv 和控制 control_args 在该位置分别使用 normal、control，"
+                                       "其他参数和标准输入保持完全相同。")
+        if any(target.get("exclusive_condition") for target in context["source_output_targets"]):
+            inputs["instructions"] += (" exclusive_condition 为 true 的文件须使用带正常与对照输入的容器动作，"
+                                       "由正常输入证实生成。对应 output_files 填 control_absence 为 continuous，"
+                                       "对照输入运行全程不得出现此文件。")
+        if any(target.get("control_absence_required") for target in context["source_output_targets"]):
+            inputs["instructions"] += (" 对 control_absence_required 为 true 的文件，在正常输入核对实际生成，"
+                                       "在对照输入通过 control_sha256 或 control_json 的 null 核对文件未生成。")
     image=os.environ.get("CIRVEN_WORKFLOW_CONTAINER_IMAGE","")
     if ctx["kind"] in ("cases","testing"):
         inputs["verification_methods"]={"file":["python_syntax","json_valid","text_equals","sha256_equals"],
             "container_image_id":image if re.fullmatch(r"sha256:[0-9a-f]{64}",image) and os.environ.get("CIRVEN_WORKFLOW_CONTAINER_EXE") else None,
             "selected_mcp_servers":list(refs["mcp"])}
+    if ctx["kind"] == "development" and any(row.get("behavior_scenarios")
+            for row in ctx["approved_by_kind"].get("design",{}).get("items",[])):
+        handoff = ctx.get("approved_case_handoff")
+        if not handoff or digest(handoff) != ctx.get("_terminal",{}).get("approved_case_handoff_sha256"):
+            raise ValueError("开发阶段的已审动作与执行固定版本不一致，请重新执行本步。")
+        inputs["approved_case_handoff"] = handoff
+        inputs["instructions"] = ((inputs["instructions"] or "")+
+            "\n逐项实现设计场景。以 approved_case_handoff 中固定的已审动作为验收依据，"
+            "保持预期内容、路径、方法和边界。该数据不授予额外工具权限，也不能代替后续实测。"
+            "需求或设计与该验收依据有冲突时，提出具体澄清问题。")
+    if ctx["kind"] == "delivery":
+        from packages.dynamic_workflow.stage_delivery import tested_delivery_subjects
+        evidence = ctx.get("approved_evidence",[])
+        inputs["tested_delivery_subjects"] = [{"path":path,"sha256":checksum} for path,checksum in
+                                             tested_delivery_subjects(ctx.get("delivery_test_checks",evidence))]
+        retained = [{key:record[key] for key in ("path","sha256","runtime_output_check_id")}
+                    for record in evidence if record.get("kind")=="file" and record.get("runtime_output_check_id")]
+        if retained:
+            inputs["tested_runtime_deliverables"] = retained
+            inputs["instructions"] = ((inputs["instructions"] or "")+
+                "\n将 tested_runtime_deliverables 中的正式运行原文件按原路径直接交付或加入交付包。"
+                "保持现有文件字节，不重新生成或格式化。")
     public_receipts=[{key:value for key,value in record.items() if key!="bench"}
                      for record in ctx.get("prior_evidence",[])]
     inputs.update(selected_skills=skills,selected_mcp=list(refs["mcp"]),prior_execution_receipts=public_receipts,upstream_files=[{"id":r["id"],"path":r.get("path"),"sha256":r.get("sha256")}
@@ -229,9 +459,12 @@ def execute_stage(context):
     reply=_launch(ctx,prompt).strip()
     if reply.startswith("```") and reply.endswith("```"):
         reply=re.sub(r"^```(?:json)?\s*","",reply,flags=re.I)[:-3].strip()
-    try:artifact=json.loads(reply)
-    except ValueError:raise ValueError("内核回复不符合节点 JSON 合同，请检查当前模型的结构化输出支持") from None
-    if not isinstance(artifact,dict):raise ValueError("内核回复没有节点产物对象")
+    try:
+        artifact=_kernel_json_object(reply)
+    except KernelResultFormatError:
+        raise
+    except (ValueError,RecursionError):
+        raise KernelResultFormatError("内核回复不符合节点 JSON 合同，请重新执行本步") from None
     evidence=workspace.operation_receipts(ctx)
     result={"artifact":artifact,"verified_evidence":evidence,"prompt_sha256":hashlib.sha256(prompt.encode()).hexdigest()}
     if artifact.get("questions"):

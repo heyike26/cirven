@@ -15,18 +15,19 @@ from packages.domain.document_import import MAX_DOCUMENT_BYTES
 from packages.domain.questions import RequestModel
 from packages.domain.store import Conflict, InvalidInput, NotFound
 from packages.dynamic_workflow.stage_delivery import receipt_bytes
-from packages.dynamic_workflow.stage_runs import StageRuns
+from packages.dynamic_workflow.stage_runs import ApprovalDestinationChanged, StageRuns
 
 
 DELIVERY_CHUNK_BYTES = 1024**2
 
 
-def _delivery_archive(owner, project_id, conversation_id, ident, node_id, approval_sha256):
+def _delivery_archive(owner, project_id, conversation_id, ident, node_id, approval_sha256, *, archive_system=3):
     stream = SpooledTemporaryFile(max_size=4*1024**2, dir=owner.data_dir)
     try:
         with ZipFile(stream,'w') as archive:
-            owner.delivery_receipt(project_id,conversation_id,ident,node_id,approval_sha256,archive=archive)
-        return stream
+            receipt = owner.delivery_receipt(project_id,conversation_id,ident,node_id,approval_sha256,
+                                             archive=archive,archive_system=archive_system)
+        return stream, hashlib.sha256(receipt_bytes(receipt)).hexdigest()
     except OSError as exc:
         stream.close()
         raise Conflict('交付包暂时无法保存到本机，请检查剩余空间后重试。') from exc
@@ -35,8 +36,14 @@ def _delivery_archive(owner, project_id, conversation_id, ident, node_id, approv
         raise
 
 
+def _confirm_delivery_receipt(owner, scope, expected_sha256):
+    receipt = owner.delivery_receipt(*scope)
+    if hashlib.sha256(receipt_bytes(receipt)).hexdigest()!=expected_sha256:
+        raise Conflict('交付凭证已变化，请重新读取后核验。')
+
+
 class DeliveryArchiveResponse(StreamingResponse):
-    def __init__(self, stream, approval):
+    def __init__(self, stream, approval, receipt_sha256):
         self.stream = stream
         length = stream.tell()
         stream.seek(0)
@@ -44,6 +51,7 @@ class DeliveryArchiveResponse(StreamingResponse):
             'Content-Disposition':f'attachment; filename="cirven-delivery-{approval[:12]}.zip"',
             'Content-Length':str(length), 'Cache-Control':'no-store',
             'X-Cirven-Delivery-Approval':approval,
+            'X-Cirven-Delivery-Receipt':receipt_sha256,
         })
 
     async def __call__(self, scope, receive, send):
@@ -84,7 +92,9 @@ class Improvement(Operation):
 class Action(Operation):
     node_id: str = Field(pattern=r'^[a-zA-Z0-9_-]{1,100}$')
     expected_revision: StrictInt = Field(ge=1)
-    action: Literal['configure','note','annotate','approve','execute','stop','recover','rework','supplement','withdraw_supplement','revise','record_manual_check']
+    action: Literal['configure','note','annotate','approve','execute','stop','recover','rework','supplement',
+                    'withdraw_supplement','revise','record_manual_check','change_original_requirement',
+                    'reanchor_annotation','withdraw_carried_annotation','confirm_annotation','attach_delivery_tests']
     payload: dict = Field(default_factory=dict)
 
 class Dialogue(Operation):
@@ -111,8 +121,12 @@ def register_stage_workflows(app):
     root = '/api/stage-workflows'
 
     @app.get(root)
-    def catalog(project_id: str, conversation_id: str):
-        return owner.list(project_id,conversation_id)
+    def catalog(project_id: str, conversation_id: str, approval_operation_id: str | None = None,
+                approval_view: Literal['active','current','historical'] = 'active'):
+        try:
+            return owner.list(project_id,conversation_id,approval_operation_id=approval_operation_id,approval_view=approval_view)
+        except ApprovalDestinationChanged as exc:
+            return JSONResponse(status_code=409,content={'error':{'code':exc.code,'message':str(exc)}})
 
     @app.post(root+'/definitions')
     def define(body: Define):
@@ -170,6 +184,12 @@ def register_stage_workflows(app):
     def improve(ident: str,node_id: str,body: Improvement):
         request=body.model_dump(exclude={'operation_id','project_id','conversation_id'})
         return owner.apply_improvement(body.project_id,body.conversation_id,ident,node_id,body.operation_id,request)
+
+    @app.get(root+'/runs/{ident}/stages/{node_id}/revision-impact')
+    def revision_impact(ident: str, node_id: str, project_id: str, conversation_id: str,
+                        revision: int = Query(ge=1,le=2**53-1)):
+        impact = owner.revision_impact(project_id,conversation_id,ident,node_id,revision)
+        return JSONResponse(impact,headers={'Cache-Control':'no-store'})
 
     @app.get(root+'/runs/{ident}/stages/{node_id}/revision-difference')
     def revision_difference(ident: str, node_id: str, project_id: str, conversation_id: str,
@@ -244,55 +264,88 @@ def register_stage_workflows(app):
     @app.get(root+'/runs/{ident}/stages/{node_id}/template-export')
     def template_export(ident: str,node_id: str,project_id: str,conversation_id: str,stage_session_id: str,
                         approval_sha256: str,format: Literal['template','text']='template'):
-        from packages.dynamic_workflow.stage_template_export import export_stage_template,original_bytes
-        run=owner.get(project_id,conversation_id,ident)
-        stage=next((s for s in run['stages'] if s['node_id']==node_id and s['stage_session_id']==stage_session_id),None)
-        if stage is None and conversation_id==stage_session_id:
-            snapshot=owner.list(project_id,conversation_id)
-            if snapshot.get('historical_node_id')==node_id:
-                stage=snapshot.get('historical_stage')
-        if (not stage or stage['status']!='approved' or stage.get('approval_sha256')!=approval_sha256 or
-                stage.get('stage_session_id')!=stage_session_id or not stage.get('template')):
-            raise NotFound('找不到所选节点这一版已审核的模板成果')
-        template=stage['template'];raw=None
-        if template.get('export_extension') not in {None, '.txt'} and format!='text':
-            with owner.store.connect() as db:
-                raw=original_bytes(db,project_id,run['conversation_id'],template)
+        from packages.dynamic_workflow.stage_template_export import export_stage_template
+
+        scope = project_id,conversation_id,ident,node_id,stage_session_id,approval_sha256
+        plain = format=='text'
+        template,artifact,raw = owner.approved_template_document(*scope,plain=plain)
         try:
-            filename,media,data=export_stage_template(template,stage['artifact'],raw,plain=(format=='text'))
+            filename,media,data = export_stage_template(template,artifact,raw,plain=plain)
         except (ValueError,TypeError,KeyError) as exc:
             raise InvalidInput(str(exc)) from None
-        return Response(data,media_type=media,headers={'Content-Disposition':"attachment; filename*=UTF-8''"+quote(filename,safe='')})
+        checked_template,checked_artifact,_ = owner.approved_template_document(*scope,plain=plain)
+        if (checked_template,checked_artifact)!=(template,artifact):
+            raise Conflict('原审核的文稿依据已变化，请重新读取。')
+        return Response(data,media_type=media,headers={
+            'Content-Disposition':"attachment; filename*=UTF-8''"+quote(filename,safe=''),
+            'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'})
 
     @app.get(root+'/runs/{ident}/stages/{node_id}/delivery-receipt')
     def delivery_receipt(ident: str,node_id: str,project_id: str,conversation_id: str,
                          approval_sha256: str = Query(pattern=r'^[a-f0-9]{64}$')):
-        receipt = owner.delivery_receipt(project_id,conversation_id,ident,node_id,approval_sha256)
+        scope = project_id,conversation_id,ident,node_id,approval_sha256
+        data = receipt_bytes(owner.delivery_receipt(*scope))
+        _confirm_delivery_receipt(owner,scope,hashlib.sha256(data).hexdigest())
         filename = f'cirven-delivery-{approval_sha256[:12]}.json'
-        return Response(receipt_bytes(receipt),media_type='application/json',
+        return Response(data,media_type='application/json',
                         headers={'Content-Disposition':f'attachment; filename="{filename}"',
                                  'Cache-Control':'no-store'})
 
     @app.get(root+'/runs/{ident}/stages/{node_id}/delivery-bundle')
     def delivery_bundle(ident: str,node_id: str,project_id: str,conversation_id: str,
                         approval_sha256: str = Query(pattern=r'^[a-f0-9]{64}$')):
-        stream = _delivery_archive(owner,project_id,conversation_id,ident,node_id,approval_sha256)
+        scope = project_id,conversation_id,ident,node_id,approval_sha256
+        stream, receipt_sha256 = _delivery_archive(owner,*scope)
         try:
-            return DeliveryArchiveResponse(stream,approval_sha256)
+            _confirm_delivery_receipt(owner,scope,receipt_sha256)
+            return DeliveryArchiveResponse(stream,approval_sha256,receipt_sha256)
         except BaseException:
             stream.close()
             raise
 
+    @app.get(root+'/runs/{ident}/stages/{node_id}/delivery-observation')
+    def delivery_observation(ident: str,node_id: str,project_id: str,conversation_id: str,receipt_id: str,
+                             approval_sha256: str = Query(pattern=r'^[a-f0-9]{64}$'),file_id: str | None = None):
+        evidence = owner.delivery_observation(project_id,conversation_id,ident,node_id,approval_sha256,
+                                              receipt_id,file_id=file_id)
+        if file_id is not None:
+            return file_attachment(*evidence)
+        return JSONResponse(evidence,headers={'Cache-Control':'no-store'})
+
+    @app.get(root+'/runs/{ident}/stages/{node_id}/delivery-planning-source')
+    def delivery_planning_source(ident: str,node_id: str,project_id: str,conversation_id: str,
+                                 approval_sha256: str = Query(pattern=r'^[a-f0-9]{64}$'),
+                                 used_by_approval_sha256: str = Query(pattern=r'^[a-f0-9]{64}$'),
+                                 source_approval_sha256: str = Query(pattern=r'^[a-f0-9]{64}$')):
+        source = owner.delivery_planning_source(project_id,conversation_id,ident,node_id,approval_sha256,
+                                                used_by_approval_sha256,source_approval_sha256)
+        return JSONResponse(source,headers={'Cache-Control':'no-store'})
+
     @app.get(root+'/runs/{ident}/stages/{node_id}/delivery-bundle-reference')
     def delivery_bundle_reference(ident: str,node_id: str,project_id: str,conversation_id: str,
-                                  approval_sha256: str = Query(pattern=r'^[a-f0-9]{64}$')):
-        with _delivery_archive(owner,project_id,conversation_id,ident,node_id,approval_sha256) as stream:
+                                  approval_sha256: str = Query(pattern=r'^[a-f0-9]{64}$'),
+                                  layout: Literal['canonical','legacy-windows'] = 'canonical'):
+        scope = project_id,conversation_id,ident,node_id,approval_sha256
+        archive_system = 0 if layout=='legacy-windows' else 3
+        stream, receipt_sha256 = _delivery_archive(owner,*scope,archive_system=archive_system)
+        with stream:
             size = stream.tell()
             stream.seek(0)
             chunks = [hashlib.sha256(chunk).hexdigest()
                       for chunk in iter(lambda: stream.read(DELIVERY_CHUNK_BYTES),b'')]
+        _confirm_delivery_receipt(owner,scope,receipt_sha256)
         return JSONResponse({'run_id':ident, 'approval_sha256':approval_sha256, 'bytes':size,
-                             'chunk_bytes':DELIVERY_CHUNK_BYTES, 'sha256_chunks':chunks},
+                             'chunk_bytes':DELIVERY_CHUNK_BYTES, 'sha256_chunks':chunks,
+                             'receipt_sha256':receipt_sha256},
+                            headers={'Cache-Control':'no-store'})
+
+    @app.get(root+'/runs/{ident}/stages/{node_id}/delivery-confirmation')
+    def delivery_confirmation(ident: str,node_id: str,project_id: str,conversation_id: str,
+                              approval_sha256: str = Query(pattern=r'^[a-f0-9]{64}$'),
+                              receipt_sha256: str = Query(pattern=r'^[a-f0-9]{64}$')):
+        scope = project_id,conversation_id,ident,node_id,approval_sha256
+        _confirm_delivery_receipt(owner,scope,receipt_sha256)
+        return JSONResponse({'run_id':ident,'approval_sha256':approval_sha256,'receipt_sha256':receipt_sha256},
                             headers={'Cache-Control':'no-store'})
 
     @app.get(root+'/runs/{ident}/stages/{node_id}/delivery-file')

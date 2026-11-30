@@ -12,13 +12,14 @@ const implementationGroups:Record<CoverageImplementationKind,[string,string]> = 
 };
 const linkStatus:Record<CoverageImplementationLink['status'],[string,string]> = {
  approved:['已审核','Approved'],review:['待审核','Awaiting approval'],
+ review_required:['审批依据待复核','Approval needs review'],
  registered:['实现已登记','Implementation registered'],
  registered_review:['实现已登记，待审核','Implementation registered, awaiting approval'],
  unverified:['缺少可核对的实现回执','Implementation receipts missing or unverified'],
 };
 const proofStatus:Record<CoverageActionProof['proof'],[string,string]>={
  missing:['缺少对应回执','Matching receipt missing'],unconfirmed:['最新回执待核对','Latest receipt unconfirmed'],
- stale:['测试输入已变化','Test inputs changed'],failed:['动作执行失败','Action failed'],
+ stale:['测试证据待复核','Test evidence needs review'],failed:['动作执行失败','Action failed'],
  blocked:['动作执行受阻','Action blocked'],verified:['动作回执已核验','Action receipt verified'],
 };
 const scenarioPaths:Record<string,[string,string]>={
@@ -74,6 +75,9 @@ export default function WorkflowCoverage(p:{
   if(result.status==='passed'&&result.basis==='mixed')return p.t('人工与自动检查均通过','Manual and automated checks passed');
   return p.t(...status[result.status]);
  }
+ const caseLabel=(item:{approved:boolean;review_required?:boolean})=>item.review_required?p.t('用例待复核','Case needs review'):
+  item.approved?p.t('用例已审核','Case approved'):p.t('用例待审核','Case awaiting approval');
+ const implementationLabel=(link:CoverageImplementationLink)=>p.t(...linkStatus[link.review_required?'review_required':link.status]);
  function Target(props:{value:CoverageTarget;link?:string}){
   const link=()=>props.link??JSON.stringify([props.value.stage_session_id,props.value.operation_id,props.value.row_id]);
   return <button class="wf-coverage-target" data-coverage-link={link()} type="button"
@@ -96,14 +100,15 @@ export default function WorkflowCoverage(p:{
       <summary>
        <WorkflowIcon name="chevron" size={14}/><span>{p.t(...implementationGroups[kind])}</span>
        <small>{links().length
-        ? links().some(link=>link.status==='unverified') ? p.t('有回执待核对','Receipts need verification')
+        ? links().some(link=>link.review_required||link.status==='review_required') ? p.t('有审批待复核','Approvals need review')
+          : links().some(link=>link.status==='unverified') ? p.t('有回执待核对','Receipts need verification')
           : p.t(`${links().length} 条关联`,`${links().length} linked`)
         : p.t('暂无关联','No links yet')}</small>
       </summary>
       <Show when={links().length} fallback={<p class="wf-coverage-caption">{p.t('此版本下还没有可定位的成果。','This version has no traceable output yet.')}</p>}>
        <ul><For each={links()}>{link=><li>
         <Target value={link} link={JSON.stringify([group(),link.stage_session_id,link.row_id,link.basis_ids])}/>
-        <p class="wf-coverage-caption">{p.t(...linkStatus[link.status])}
+        <p class="wf-coverage-caption">{implementationLabel(link)}
          <Show when={link.basis_ids?.length}> · {p.t('依据','Basis')} {link.basis_ids!.join('、')}</Show>
         </p>
        </li>}</For></ul>
@@ -135,13 +140,13 @@ export default function WorkflowCoverage(p:{
        const prefix=[group,action.case.stage_session_id,action.case.row_id,action.id];
        return <li>
         <p class="wf-criterion-action-title"><strong>{action.id}</strong>
-         <small>{action.case.approved?p.t('用例已审核','Case approved'):p.t('用例待审核','Case awaiting approval')}</small></p>
+         <small>{caseLabel(action.case)}</small></p>
         <Target value={action.case} link={JSON.stringify([...prefix,'case'])}/>
         <Show when={action.scenarios.length} fallback={<p class="wf-coverage-caption">{p.t('暂无可定位的设计场景','No traceable design scenario yet')}</p>}>
          <ul><For each={action.scenarios}>{scenario=><li>
           <Target value={scenario} link={JSON.stringify([...prefix,'scenario',scenario.stage_session_id,scenario.row_id,scenario.scenario_id])}/>
           <p class="wf-coverage-caption">{scenario.scenario_id} · {p.t(...(scenarioPaths[scenario.path_kind]??[scenario.path_kind,scenario.path_kind]))}
-           {' · '}{p.t(...linkStatus[scenario.status])}</p>
+           {' · '}{implementationLabel(scenario)}</p>
           <p class="wf-criterion-condition">{scenario.condition}</p>
          </li>}</For></ul>
         </Show>
@@ -176,18 +181,23 @@ export default function WorkflowCoverage(p:{
     <Show when={value().historical}><p class="wf-coverage-caption">{p.t('历史覆盖 · 按当时的审核与执行版本查看。','Historical coverage · Showing the versions originally reviewed and tested.')}</p></Show>
     <Show when={value().ambiguous}><p class="wf-coverage-caption" role="status">{p.t('部分关联的编号重复，待确认对应条目。','Some references have duplicate IDs and need clarification.')}</p></Show>
     <Show when={value().version_uncertain}><p class="wf-coverage-caption" role="status">{p.t('部分旧记录缺少可唯一核对的版本。','Some older records lack a uniquely identifiable version.')}</p></Show>
+    <Show when={value().source_changed}><p class="wf-coverage-caption" role="status">{p.t(
+     '需求原文已变更。重新执行需求梳理后可查看本版覆盖。','Request text changed. Rerun requirements to see coverage for this revision.')}</p></Show>
     <section>
      <h3>{p.t('需求落实与测试','Implementation and testing')}</h3>
-     <Show when={value().requirements.length} fallback={<p class="wf-coverage-caption">{value().withdrawn?p.t('这条原始需求已撤回。','This request was withdrawn.'):p.t('当前没有可定位的包需求。','There are no linked requirements yet.')}</p>}>
+     <Show when={value().requirements.length} fallback={<p class="wf-coverage-caption">{value().retired?
+      p.t('这条原始需求已明确移出本版。','This requirement was explicitly removed from this revision.'):
+      value().withdrawn?p.t('这条原始需求已撤回。','This request was withdrawn.'):p.t('当前没有可定位的包需求。','There are no linked requirements yet.')}</p>}>
       <ol class="wf-coverage-requirements"><For each={value().requirements}>{requirement=><li>
        <Target value={requirement}/>
-       <p class="wf-coverage-caption">{requirement.approved?p.t('包需求已审核','Requirement approved'):p.t('包需求待审核','Requirement awaiting approval')}</p>
+       <p class="wf-coverage-caption">{requirement.review_required?p.t('包需求待复核','Requirement needs review'):
+        requirement.approved?p.t('包需求已审核','Requirement approved'):p.t('包需求待审核','Requirement awaiting approval')}</p>
         <Show when={requirement.criteria?.length}><Criteria row={requirement.row_id} value={requirement.criteria!}/></Show>
         <Show when={requirement.implementation}>{link=><Implementation row={requirement.row_id} value={link()}/>}</Show>
         <Show when={requirement.cases.length} fallback={<p class="wf-coverage-caption">{p.t('当前没有可定位的验收用例。','There are no linked acceptance cases yet.')}</p>}>
          <ol class="wf-coverage-cases"><For each={requirement.cases}>{item=><li>
           <Target value={item}/>
-          <p class="wf-coverage-caption">{item.approved?p.t('用例已审核','Case approved'):p.t('用例待审核','Case awaiting approval')}</p>
+          <p class="wf-coverage-caption">{caseLabel(item)}</p>
           <Show when={item.results.length} fallback={<p class="wf-coverage-caption">{p.t('当前没有对应测试结果。','There are no matching test results yet.')}</p>}>
            <ul class="wf-coverage-results"><For each={item.results}>{result=><li>
             <Target value={result}/><small class="wf-coverage-result-state" data-status={result.status}>{resultLabel(result)}</small>

@@ -4,6 +4,7 @@
 **/dist/
 **/__pycache__/
 *.py[cod]
+/.venv
 /.venv*/
 /.pytest_cache/
 /staging-native-ui/

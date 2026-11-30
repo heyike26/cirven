@@ -8,9 +8,11 @@ export function WorkflowDraftNotice(p:{message:string}){
 }
 
 export default function WorkflowDialog(p:{
-  open:boolean;title:string;onClose:()=>void;children:JSX.Element;side?:boolean;size?:'compact'|'regular'|'tools';locale?:string;childScroll?:boolean;draftNotice?:string
+  open:boolean;title:string;onClose:()=>void;children:JSX.Element;side?:boolean;size?:'compact'|'regular'|'tools'|'originals';locale?:string;childScroll?:boolean;draftNotice?:string;scrollBasis?:string
 }){
   let dialog!:HTMLDialogElement;
+  let body!:HTMLDivElement;
+  let lastScrollBasis:string|undefined;
   let trigger:HTMLElement|null=null;
   let backdropPress=false;
   const titleId=createUniqueId();
@@ -23,6 +25,8 @@ export default function WorkflowDialog(p:{
       trigger=document.activeElement instanceof HTMLElement?document.activeElement:null;
       backdropPress=false;
       dialog.showModal();
+      if(p.scrollBasis!==undefined&&p.scrollBasis!==lastScrollBasis)body.scrollTop=0;
+      lastScrollBasis=p.scrollBasis;
     } else if(!p.open&&dialog.open){
       dialog.close();
       restore();
@@ -38,7 +42,7 @@ export default function WorkflowDialog(p:{
         <button type="button" class="wf-icon-button" aria-label={p.locale==='en'?'Close':'关闭'} onClick={p.onClose}><WorkflowIcon name="close"/></button>
       </header>
       {p.draftNotice!==undefined&&<WorkflowDraftNotice message={p.draftNotice}/>}
-      <div class="wf-dialog-body" data-child-scroll={p.childScroll||undefined}>{p.children}</div>
+      <div class="wf-dialog-body" ref={body} data-child-scroll={p.childScroll||undefined}>{p.children}</div>
     </div>
   </dialog>;
 }

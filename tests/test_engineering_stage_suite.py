@@ -132,10 +132,10 @@ def test_rejects_unknown_without_host_command(configured,monkeypatch):
 
 def test_observation_contract_rejects_empty_and_wrong_output_at_exit_zero(configured,monkeypatch):
     from packages.dynamic_workflow.stage_assertions import action_digest, case_receipt_issues
-    from packages.dynamic_workflow.stage_contracts import CONTRACT_VERSION
+    from packages.dynamic_workflow.stage_contracts import RUNTIME_TARGET_V8_CONTRACT_VERSION
 
     ctx, calls = configured
-    ctx["contract_version"] = CONTRACT_VERSION
+    ctx["contract_version"] = RUNTIME_TARGET_V8_CONTRACT_VERSION
     case, = ctx["approved_by_kind"]["cases"]["items"]
     case["actions"] = case["actions"][:1]
     cmd = case["actions"][0]["argv"]
@@ -266,7 +266,87 @@ def test_output_limit_and_cancel_cleanup(configured,monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         suite.run_suite(ctx,"TC-1",["tests"])
     assert calls()[-1]["cmd"][:2]==["container","ls"]
-    assert len([r for r in operation_receipts(ctx) if r["kind"]=="check"])==1
+    failed, pending = [entry for entry in operation_receipts(ctx) if entry["kind"]=="check"]
+    assert failed == record
+    assert pending["action_id"]=="check-3" and pending["status"]=="unconfirmed"
+    assert pending["exit_code"] is None
+
+
+@pytest.mark.parametrize(("program","valid"),[
+    ("printf 'ready\\n' >&2", False),
+    ("printf 'ready\\n'; printf 'warning\\n' >&2", False),
+    ("printf ready", False),
+    ("printf 'ready\\n'; printf 'first\\n' >&2; exit 5", False),
+    ("printf 'ready\\n'; yes x | head -c 70000 >&2", False),
+    ("printf 'ready\\n'; yes x | head -c 1049000; yes x | head -c 1049000 >&2", False),
+    ("printf 'ready\\n'", True),
+])
+def test_direct_program_cannot_replace_or_pollute_approved_output(configured, program, valid):
+    from packages.dynamic_workflow.stage_assertions import case_receipt_issues
+    from packages.dynamic_workflow.stage_contracts import CONTRACT_VERSION, RUNTIME_TARGET_V8_CONTRACT_VERSION
+
+    ctx, _ = configured
+    ctx["contract_version"] = CONTRACT_VERSION
+    case, = ctx["approved_by_kind"]["cases"]["items"]
+    path = "dist/device"
+    command = ["./"+path]
+    case["actions"] = [{"id":"direct","method":"container_suite","argv":command,
+        "subject_path":path,"image_id":IMAGE,"timeout_seconds":120,"expected_output":"ready\n"}]
+    built = file_write({**ctx,"stage_session_id":"D"},path,"#!/bin/sh\n"+program+"\n","")
+    ctx["approved_evidence"] = [built]
+    ctx["approved_subjects"] = {path:{"path":path,"sha256":built["sha256"],"file_receipt_id":built["id"],
+                                    "node_id":"dev","stage_session_id":"D","approval_sha256":"a"*64}}
+    check = suite.run_suite(ctx, "TC-1", command)
+    report = {"items":[{"case_id":"TC-1","evidence_refs":[check["id"]]}]}
+    assert (check["status"]=="passed")==valid
+    assert bool(case_receipt_issues(report,ctx["approved_by_kind"],[check],require_streams=True)) != valid
+    if program == "printf 'ready\\n' >&2":
+        old = suite.run_suite({**ctx,"contract_version":RUNTIME_TARGET_V8_CONTRACT_VERSION,
+                               "operation_id":"legacy-merged"}, "TC-1", command)
+        assert old["status"]=="passed" and old["output_matches"] and "stderr" not in old
+    if "1049000" in program:
+        assert check["limit"] == "output_limit"
+    elif "70000" in program:
+        assert check["stderr"]["truncated"] and "observed_sha256" not in check["stderr"]
+    if valid:
+        for changed in (None, {**check["stderr"],"observed_sha256":"c"*64},
+                        {**check["stderr"],"truncated":True}):
+            assert case_receipt_issues(report,ctx["approved_by_kind"],[{**check,"stderr":changed}],require_streams=True)
+        legacy = {key:value for key,value in check.items() if key!="stderr"}
+        assert not case_receipt_issues(report,ctx["approved_by_kind"],[legacy])
+
+
+def test_contrast_can_require_diagnostics_and_an_empty_stdout(configured):
+    from copy import deepcopy
+    from packages.dynamic_workflow.stage_assertions import case_receipt_issues
+    from packages.dynamic_workflow.stage_contracts import CONTRACT_VERSION
+
+    ctx, _ = configured
+    ctx["contract_version"] = CONTRACT_VERSION
+    case, = ctx["approved_by_kind"]["cases"]["items"]
+    path = "dist/device"
+    command = ["./"+path]
+    action = {"id":"direct","method":"container_suite","argv":command,"subject_path":path,
+              "image_id":IMAGE,"timeout_seconds":120,"expected_output":"ready\n","expected_stderr":"trace\n",
+              "input_pair":{"normal_stdin":"OK\n","control_stdin":"BAD\n","control_expected_output":"",
+                            "control_expected_stderr":"invalid\n","control_exit_code":2}}
+    case["actions"] = [action]
+    built = file_write({**ctx,"stage_session_id":"D"},path,
+        '#!/bin/sh\nread -r input\nif [ "$input" = OK ]; then echo ready; echo trace >&2; '
+        'else echo invalid >&2; exit 2; fi\n',"")
+    ctx["approved_evidence"] = [built]
+    ctx["approved_subjects"] = {path:{"path":path,"sha256":built["sha256"],"file_receipt_id":built["id"],
+                                    "node_id":"dev","stage_session_id":"D","approval_sha256":"a"*64}}
+    receipt = suite.run_suite(ctx, "TC-1", command)
+    assert receipt["status"]=="passed" and receipt["stderr"]["preview"]=="trace\n"
+    assert receipt["control"]["output_matches"] and receipt["control"]["stderr"]["preview"]=="invalid\n"
+    report = {"items":[{"case_id":"TC-1","evidence_refs":[receipt["id"]]}]}
+    assert not case_receipt_issues(report,ctx["approved_by_kind"],[receipt],require_streams=True)
+    forged = deepcopy(receipt)
+    forged["control"]["stderr"] = deepcopy(receipt["stderr"])
+    assert case_receipt_issues(report,ctx["approved_by_kind"],[forged],require_streams=True)
+    later_failure = {**receipt, "id":"failed-retry","status":"failed"}
+    assert case_receipt_issues(report,ctx["approved_by_kind"],[receipt,later_failure],require_streams=True)
 
 
 def test_timeout_of_actual_pipe_command(tmp_path):

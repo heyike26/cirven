@@ -587,7 +587,7 @@ export default function App() {
     const sameThread=threadScope()?.project_id===pid&&threadScope()?.conversation_ref.id===id;
     const workflowMode=workflowKey?localStorage.getItem(workflowKey):null;
     const nextWorkflow=(!sameThread||destination)&&workflowTarget&&workflowMode!=='daily'
-      ?await stageApi.list(workflowTarget,signal).catch(reason=>{
+      ?await stageApi.list(workflowTarget,signal,typeof destination==='object'?destination.approval:undefined).catch(reason=>{
         if(workflowMode==='workflow'&&threadScope())throw reason;
         return undefined;
       }):undefined;

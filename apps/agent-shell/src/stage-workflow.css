@@ -75,7 +75,9 @@
 .wf-stage-picker>.wf-icon:first-child{grid-column:1;grid-row:1}.wf-stage-picker>.wf-icon:last-child{grid-column:3;grid-row:1}
 .wf-mobile-nav>span:last-child{margin-left:auto;color:var(--wf-muted);font-size:13px;white-space:nowrap}
 .wf-nav[data-long=true] .wf-stage-track{display:none}.wf-nav[data-long=true] .wf-mobile-nav{display:flex}
-.wf-column button.wf-return{justify-self:start;background:var(--wf-paper);border-color:var(--wf-line);color:var(--wf-accent-ink)}
+.wf-column button.wf-return{justify-self:start;max-inline-size:100%;text-align:start;background:var(--wf-paper);border-color:var(--wf-line);color:var(--wf-accent-ink)}
+.wf-return .wf-icon{flex:none}
+.wf-return>span:last-child{min-width:0;white-space:normal;overflow-wrap:anywhere}
 .wf-page,.wf-definition,.wf-library-layout{background:var(--wf-paper);border:1px solid var(--wf-line);border-radius:16px;box-shadow:0 4px 16px rgb(40 54 49 / .04)}
 .wf-page{display:grid;gap:clamp(18px,2.1cqi,28px);padding:clamp(19px,3.5cqi,44px)}
 .wf-heading{align-items:center}.wf-eyebrow,.wf-muted,.wf-row-id,.wf-column small,.wf-column time{color:var(--wf-muted);font-size:13px}
@@ -138,6 +140,8 @@
 .wf-dialog[data-size=compact]{max-width:min(540px,calc(100vw - 32px));height:min(368px,calc(100dvh - 32px))}
 .wf-dialog[data-size=tools]{max-width:min(540px,calc(100vw - 32px));height:min(28rem,calc(100dvh - 32px))}
 .wf-dialog[data-size=regular]{max-width:min(640px,calc(100vw - 32px));height:min(620px,calc(100dvh - 32px))}
+.wf-dialog[data-size=originals]{max-width:min(640px,calc(100vw - 32px));height:min(780px,calc(100dvh - 32px))}
+.wf-dialog[data-size=originals]>.wf-dialog-inner{block-size:100%}
 .wf-dialog[data-side=true]{inset:0 0 0 auto;margin:0;width:min(490px,100vw);max-width:100vw;max-height:100dvh;height:100dvh;border-radius:15px 0 0 15px}
 .wf-dialog-heading{background:var(--wf-paper);padding:16px 22px;border-bottom:1px solid var(--wf-line)}
 .wf-dialog-body{padding:20px 22px 30px;min-block-size:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable}

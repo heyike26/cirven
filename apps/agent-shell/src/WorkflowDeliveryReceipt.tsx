@@ -1,13 +1,24 @@
-import {createMemo,createSignal,For,onCleanup,Show} from 'solid-js';
-import {stageApi,type DeliveryBundleReference,type StageRun,type RunStage} from './stage-workflows';
+import {ApiError} from './api';
+import {createEffect,createMemo,createSignal,For,onCleanup,Show} from 'solid-js';
+import {stageApi,type DeliveryBundleReference,type DeliveryPlanningSource,type StageRun,type RunStage} from './stage-workflows';
 import WorkflowDialog from './WorkflowDialog';
 import {WorkflowIcon} from './WorkflowIcon';
+import {PlanningApprovalContent} from './WorkflowPlanningSource';
+import WorkflowDeliveryEvidence,{deliveryEvidenceCount,validDeliveryEvidence,type DeliveryTestResult,type ReleaseReplay,type RuntimeBinding} from './WorkflowDeliveryEvidence';
 
 type Receipt = {
  schema:string;run_id:string;delivery_approval_sha256:string;
- files:ReceiptFile[];approvals:unknown[];test_results:{checks:{source:string}[]}[];
+ files:ReceiptFile[];approvals:unknown[];test_results:DeliveryTestResult[];
+ required_deliverables?:RequiredDeliverable[];
+ planning_sources?:PlanningSource[];
+ runtime_output_bindings?:RuntimeBinding[];
+ release_replays?:ReleaseReplay[];
 };
 type ReceiptFile={path:string;bytes:number;sha256:string;members?:ReceiptFile[]};
+type RequiredDeliverable={path:string;sha256:string;requirement_ids:string[];locations:string[][]};
+type ApprovalVersion={run_id:string;node_id:string;node_name:string;stage_session_id:string;approval_sha256:string};
+type PlanningSource={used_by:ApprovalVersion;source:ApprovalVersion&{artifact_sha256:string;input_approvals:string[]}};
+type SourceRead={status:'loading'}|{status:'error';message:string}|{status:'ready';approval:DeliveryPlanningSource};
 type Verification={status:'match'|'mismatch'|'error';text:string};
 
 const chunkBytes=1024**2;
@@ -39,8 +50,24 @@ function receiptEntries(files:ReceiptFile[], container=''){
  }
  return rows;
 }
+function validRequiredDeliverables(entries:RequiredDeliverable[]|undefined){
+ return entries===undefined||(Array.isArray(entries)&&entries.length<=16384&&entries.every(entry=>entry&&typeof entry.path==='string'&&
+  typeof entry.sha256==='string'&&/^[a-f0-9]{64}$/.test(entry.sha256)&&Array.isArray(entry.requirement_ids)&&
+  entry.requirement_ids.length>0&&entry.requirement_ids.every(id=>typeof id==='string')&&Array.isArray(entry.locations)&&
+  entry.locations.length>0&&entry.locations.every(parts=>Array.isArray(parts)&&parts.at(-1)===entry.path&&
+   parts.every(path=>typeof path==='string'))));
+}
+const deliveryIdentity=(path:string,digest:string)=>JSON.stringify([path,digest]);
+const sha256=(value:unknown)=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value);
+function validPlanningSources(entries:PlanningSource[]|undefined){
+ const version=(item:ApprovalVersion|undefined)=>!!item&&sha256(item.approval_sha256)&&
+  [item.run_id,item.node_id,item.node_name,item.stage_session_id].every(value=>typeof value==='string'&&!!value);
+ return entries===undefined||(Array.isArray(entries)&&entries.every(item=>item&&version(item.used_by)&&version(item.source)&&
+  sha256(item.source.artifact_sha256)&&Array.isArray(item.source.input_approvals)&&item.source.input_approvals.every(sha256)));
+}
 function matchingReference(ref:DeliveryBundleReference,run:string,approval:string){
  return ref?.run_id===run&&ref.approval_sha256===approval&&ref.chunk_bytes===chunkBytes&&
+  sha256(ref.receipt_sha256)&&
   Number.isSafeInteger(ref.bytes)&&ref.bytes>0&&Array.isArray(ref.sha256_chunks)&&
   ref.sha256_chunks.length===Math.ceil(ref.bytes/chunkBytes)&&ref.sha256_chunks.every(sha=>typeof sha==='string'&&/^[a-f0-9]{64}$/.test(sha));
 }
@@ -56,27 +83,51 @@ async function matchesFile(file:File,reference:DeliveryBundleReference,signal:Ab
  return !signal.aborted;
 }
 
-export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;t:(zh:string,en:string)=>string}){
+export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;historical?:boolean;t:(zh:string,en:string)=>string;onEvidenceStatus?:(available:boolean)=>void}){
  const [open,setOpen]=createSignal(false),[busy,setBusy]=createSignal(false);
  const [failure,setFailure]=createSignal('');
  const [ready,setReady]=createSignal<Receipt>();
  const [bundling,setBundling]=createSignal(false),[actionError,setActionError]=createSignal('');
  const [checking,setChecking]=createSignal(false),[verification,setVerification]=createSignal<Verification>();
  const [retryFile,setRetryFile]=createSignal<File>();
- const [showFiles,setShowFiles]=createSignal(false),[query,setQuery]=createSignal(''),[visibleLimit,setVisibleLimit]=createSignal(filePage);
- let receiptArea:HTMLDivElement|undefined,fileTrigger:HTMLButtonElement|undefined,fileSearch:HTMLInputElement|undefined;
+ const [view,setView]=createSignal<'all'|'required'|'sources'|'source'|'evidence'>(),[query,setQuery]=createSignal(''),[visibleLimit,setVisibleLimit]=createSignal(filePage);
+ const [sourceTarget,setSourceTarget]=createSignal<PlanningSource>(),[sourceRead,setSourceRead]=createSignal<SourceRead>();
+ let receiptArea:HTMLDivElement|undefined,fileTrigger:HTMLButtonElement|undefined,requiredTrigger:HTMLButtonElement|undefined;
+ let sourcesTrigger:HTMLButtonElement|undefined,detailHeading:HTMLHeadingElement|undefined;
+ let evidenceTrigger:HTMLButtonElement|undefined;
+ let fileSearch:HTMLInputElement|undefined;
+ let sourceList:HTMLDivElement|undefined,sourceOpener:HTMLButtonElement|undefined,sourceScroll=0,openedVersion='';
  let fileList:HTMLDivElement|undefined, overviewScroll=0;
  let controller:AbortController|undefined,bundleRequest:AbortController|undefined,checkRequest:AbortController|undefined;
+ let sourceRequest:AbortController|undefined;
  let picker:HTMLInputElement|undefined,verifyEntry:HTMLButtonElement|undefined;
  const t=p.t;
- const rows=createMemo(()=>showFiles()?receiptEntries(ready()?.files??[]):[]);
+ const required=createMemo(()=>new Map((ready()?.required_deliverables??[])
+  .map(entry=>[deliveryIdentity(entry.path,entry.sha256),entry.requirement_ids])));
+ const sources=()=>ready()?.planning_sources??[];
+ const evidenceCount=()=>{const receipt=ready();return receipt?deliveryEvidenceCount(receipt):0;};
+ const rows=createMemo(()=>{
+  if(view()!=='all'&&view()!=='required')return [];
+  return receiptEntries(ready()?.files??[]).map(entry=>({...entry,
+   requirements:required().get(deliveryIdentity(entry.file.path,entry.file.sha256))??[]}))
+   .filter(entry=>view()!=='required'||entry.requirements.length>0);
+ });
  const filtered=createMemo(()=>{
   const term=query().trim().toLowerCase();
-  return term?rows().filter(entry=>entry.search.includes(term)):rows();
+  return term?rows().filter(entry=>entry.search.includes(term)||
+   view()==='required'&&entry.requirements.some(id=>id.toLowerCase().includes(term))):rows();
  });
  const sizeFormat=createMemo(()=>new Intl.NumberFormat(t('zh-CN','en')));
- onCleanup(()=>{controller?.abort();bundleRequest?.abort();checkRequest?.abort();});
+ const currentVersion=()=>JSON.stringify([p.run.project_id,p.run.id,p.stage.node_id,p.stage.stage_session_id,
+  p.stage.approval_sha256,p.stage.status]);
+ const sourceApproval=()=>{const result=sourceRead();return result?.status==='ready'?result.approval:undefined;};
+ const sourceError=()=>{const result=sourceRead();return result?.status==='error'?result.message:undefined;};
+ createEffect(()=>{if(open()&&currentVersion()!==openedVersion)close();});
+ onCleanup(()=>{controller?.abort();bundleRequest?.abort();checkRequest?.abort();sourceRequest?.abort();});
 
+ function reportEvidenceLoss(error:unknown){
+  if(error instanceof ApiError&&(error.status===409||error.status===404))p.onEvidenceStatus?.(false);
+ }
  async function load(download=false){
   const sha=p.stage.approval_sha256,run=p.run,stage=p.stage;
   if(!sha||busy()||bundleRequest||checkRequest||stage.status!=='approved')return;
@@ -93,13 +144,16 @@ export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;t
    const receipt:Receipt=JSON.parse(new TextDecoder().decode(bytes));
    if(receipt.schema!=='cirven.workflow.delivery-receipt.v1'||receipt.run_id!==run.id||
       receipt.delivery_approval_sha256!==sha||!validReceiptFiles(receipt.files)||
-      !Array.isArray(receipt.approvals)||!Array.isArray(receipt.test_results)||
-      receipt.test_results.some(result=>!Array.isArray(result.checks)))
+      !Array.isArray(receipt.approvals)||!Array.isArray(receipt.test_results)||!validRequiredDeliverables(receipt.required_deliverables)||
+      !validPlanningSources(receipt.planning_sources)||receipt.test_results.some(result=>!Array.isArray(result?.checks))||
+      !validDeliveryEvidence(receipt))
     throw Error(t('返回的凭证与这一版交付不一致。','The receipt belongs to a different delivery.'));
    setReady(receipt);
+   p.onEvidenceStatus?.(true);
    if(download)saveDownload(new Blob([bytes],{type:'application/json'}),sha,'json');
   }catch(error){
    if(stillOpen()){
+    reportEvidenceLoss(error);
     const message=error instanceof Error?error.message:t('暂时无法核对这版交付。','Could not verify this delivery.');
     if(download)setActionError(message);
     else setFailure(message);
@@ -117,27 +171,75 @@ export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;t
   checkRequest=undefined;
   setOpen(false);setReady(undefined);setFailure('');setBusy(false);setBundling(false);setActionError('');
   setChecking(false);setRetryFile(undefined);setVerification(undefined);
-  setShowFiles(false);setQuery('');setVisibleLimit(filePage);
+  resetSource();
+  setView(undefined);setQuery('');setVisibleLimit(filePage);
  }
- function openFiles(){
+ function resetSource(){
+  sourceRequest?.abort();
+  sourceRequest=undefined;
+  setSourceTarget(undefined);setSourceRead(undefined);
+ }
+ function openSource(proof:PlanningSource,trigger:HTMLButtonElement){
+  sourceOpener=trigger;
+  sourceScroll=sourceList?.scrollTop??0;
+  setSourceTarget(proof);
+  setView('source');
+  void loadSource();
+ }
+ async function loadSource(){
+  const proof=sourceTarget(),run=p.run,stage=p.stage,version=openedVersion,sha=stage.approval_sha256;
+  if(!proof||!sha||sourceRequest||view()!=='source'||version!==currentVersion()||
+     ready()?.delivery_approval_sha256!==sha)return;
+  const request=sourceRequest=new AbortController();
+  const active=()=>!request.signal.aborted&&open()&&view()==='source'&&sourceTarget()===proof&&version===currentVersion();
+  setSourceRead({status:'loading'});
+  queueMicrotask(()=>{if(active())detailHeading?.focus({preventScroll:true});});
+  try{
+   const snapshot=await stageApi.deliveryPlanningSource(run,stage,sha,proof.used_by.approval_sha256,
+    proof.source.approval_sha256,request.signal);
+   if(!active())return;
+   const origin=proof.source;
+   if(snapshot.run_id!==origin.run_id||snapshot.node_id!==origin.node_id||snapshot.stage_session_id!==origin.stage_session_id||
+      snapshot.approval_sha256!==origin.approval_sha256||snapshot.used_by_approval_sha256!==proof.used_by.approval_sha256)
+    throw Error(t('返回的审批与凭证中的复用来源不一致。','The approval does not match this receipt’s source.'));
+   setSourceRead({status:'ready',approval:snapshot});
+  }catch(error){
+   if(active())setSourceRead({status:'error',message:error instanceof Error?error.message:
+    t('暂时无法读取原审批。','Could not read the original approval.')});
+  }finally{
+   if(sourceRequest===request)sourceRequest=undefined;
+  }
+ }
+ function backToSources(){
+  const trigger=sourceOpener,scroll=sourceScroll;
+  resetSource();
+  setView('sources');
+  queueMicrotask(()=>{
+   if(!open()||view()!=='sources')return;
+   if(sourceList)sourceList.scrollTop=scroll;
+   (trigger?.isConnected?trigger:detailHeading)?.focus({preventScroll:true});
+  });
+ }
+ function openDetail(mode:'all'|'required'|'sources'|'evidence'){
   const body=receiptArea?.closest('.wf-dialog-body');
   overviewScroll=body?.scrollTop??0;
-  setShowFiles(true);
-  queueMicrotask(()=>{if(open()&&showFiles())fileSearch?.focus({preventScroll:true});});
+  setView(mode);
+  queueMicrotask(()=>{if(open()&&view()===mode)(mode==='all'||mode==='required'?fileSearch:detailHeading)?.focus({preventScroll:true});});
  }
  function backToReceipt(){
-  setShowFiles(false);setQuery('');setVisibleLimit(filePage);
+  const previous=view();
+  setView(undefined);setQuery('');setVisibleLimit(filePage);
   queueMicrotask(()=>{
-   if(!open()||showFiles())return;
+   if(!open()||view())return;
    const body=receiptArea?.closest('.wf-dialog-body');
    if(body)body.scrollTop=overviewScroll;
-   fileTrigger?.focus({preventScroll:true});
+   (previous==='sources'?sourcesTrigger:previous==='evidence'?evidenceTrigger:previous==='required'?requiredTrigger:fileTrigger)?.focus({preventScroll:true});
   });
  }
  function moreFiles(){
   const start=visibleLimit();
   setVisibleLimit(start+filePage);
-  queueMicrotask(()=>fileList?.querySelectorAll<HTMLElement>('summary')[start]?.focus());
+  queueMicrotask(()=>(view()==='sources'?sourceList:fileList)?.querySelectorAll<HTMLElement>('summary')[start]?.focus());
  }
  function saveDownload(payload:Blob,approval:string,extension:'json'|'zip'){
   const url=URL.createObjectURL(payload);
@@ -148,6 +250,11 @@ export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;t
    link.click();
   }finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
  }
+ async function confirmDelivery(run:StageRun,stage:RunStage,approval:string,receipt:string,signal:AbortSignal){
+  const current=await stageApi.deliveryConfirmation(run,stage,approval,receipt,signal);
+  if(current?.run_id!==run.id||current.approval_sha256!==approval||current.receipt_sha256!==receipt)
+   throw Error(t('核验依据与此审核版本不一致。','The confirmation belongs to a different approval.'));
+ }
  async function saveBundle(){
   const run=p.run,stage=p.stage,approval=stage.approval_sha256;
   if(!approval||ready()?.delivery_approval_sha256!==approval||busy()||bundleRequest||checkRequest)return;
@@ -156,14 +263,24 @@ export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;t
   setBundling(true);setActionError('');setVerification(undefined);setRetryFile(undefined);
   try{
    const response=await stageApi.deliveryBundle(run,stage,approval,request.signal);
-   if(response.headers.get('content-type')!=='application/zip'||response.headers.get('x-cirven-delivery-approval')!==approval){
+   const proof=response.headers.get('x-cirven-delivery-receipt');
+   if(response.headers.get('content-type')!=='application/zip'||response.headers.get('x-cirven-delivery-approval')!==approval||
+      typeof proof!=='string'||!sha256(proof)){
     await response.body?.cancel();
     throw Error(t('返回的交付包与此审核版本不一致。','The bundle belongs to a different approval.'));
    }
    const blob=await response.blob();
-   if(!request.signal.aborted&&p.stage.approval_sha256===approval)saveDownload(blob,approval,'zip');
+   if(request.signal.aborted||p.stage.approval_sha256!==approval)return;
+   await confirmDelivery(run,stage,approval,proof,request.signal);
+   if(!request.signal.aborted&&p.stage.approval_sha256===approval){
+    p.onEvidenceStatus?.(true);
+    saveDownload(blob,approval,'zip');
+   }
   }catch(error){
-   if(!request.signal.aborted)setActionError(error instanceof Error?error.message:t('暂时无法下载交付包。','Could not download the delivery bundle.'));
+   if(!request.signal.aborted&&p.stage.approval_sha256===approval){
+    reportEvidenceLoss(error);
+    setActionError(error instanceof Error?error.message:t('暂时无法下载交付包。','Could not download the delivery bundle.'));
+   }
   }finally{
    if(bundleRequest===request){bundleRequest=undefined;setBundling(false);}
   }
@@ -179,12 +296,24 @@ export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;t
    if(request.signal.aborted||p.stage.approval_sha256!==approval)return;
    if(!matchingReference(ref,run.id,approval))
     throw Error(t('核验依据与此审核版本不一致。','The reference belongs to a different approval.'));
-   const match=await matchesFile(file,ref,request.signal);
+   let match=await matchesFile(file,ref,request.signal);
    if(request.signal.aborted||p.stage.approval_sha256!==approval)return;
+   if(!match&&file.size===ref.bytes){
+    const legacy=await stageApi.deliveryBundleReference(run,stage,approval,request.signal,'legacy-windows');
+    if(request.signal.aborted||p.stage.approval_sha256!==approval)return;
+    if(!matchingReference(legacy,run.id,approval)||legacy.receipt_sha256!==ref.receipt_sha256)
+     throw Error(t('核验依据与此审核版本不一致。','The reference belongs to a different approval.'));
+    match=await matchesFile(file,legacy,request.signal);
+    if(request.signal.aborted||p.stage.approval_sha256!==approval)return;
+   }
+   if(match)await confirmDelivery(run,stage,approval,ref.receipt_sha256,request.signal);
+   if(request.signal.aborted||p.stage.approval_sha256!==approval)return;
+   if(match)p.onEvidenceStatus?.(true);
    setVerification(match?{status:'match',text:t('核验通过。所选 ZIP 与本版交付完全一致。','Verified. This ZIP matches the approved bundle byte for byte.')}
     :{status:'mismatch',text:t('所选 ZIP 与本版交付不一致。请核对版本。','This ZIP differs from the approved bundle. Check its version.')});
   }catch(error){
    if(!request.signal.aborted&&p.stage.approval_sha256===approval){
+    reportEvidenceLoss(error);
     setRetryFile(file);
     setVerification({status:'error',text:error instanceof Error?error.message:t('暂时无法核验交付包。','Could not verify this delivery bundle.')});
    }
@@ -192,14 +321,16 @@ export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;t
    if(checkRequest===request){checkRequest=undefined;setChecking(false);}
   }
  }
+ const receiptTitle=()=>p.historical?t('历史交付凭证','Historical delivery receipt'):t('交付凭证','Delivery receipt');
  return <>
-  <button type="button" class="wf-receipt-entry" aria-haspopup="dialog" onClick={event=>{
+  <button type="button" class="wf-receipt-entry" data-historical={p.historical||undefined} aria-haspopup="dialog" onClick={event=>{
    event.currentTarget.focus({preventScroll:true});
+   openedVersion=currentVersion();
    setOpen(true);void load();
-  }}><WorkflowIcon name="check" size={16}/>{t('交付凭证','Delivery receipt')}</button>
-  <WorkflowDialog open={open()} title={t('交付凭证','Delivery receipt')} size="compact" locale={t('zh-CN','en')} onClose={close}>
-   <div class="wf-delivery-receipt" ref={receiptArea} data-show-files={showFiles()}>
-    <Show when={showFiles()} fallback={<>
+  }}><WorkflowIcon name={p.historical?'history':'check'} size={16}/>{receiptTitle()}</button>
+  <WorkflowDialog open={open()} title={receiptTitle()} size="compact" locale={t('zh-CN','en')} onClose={close}>
+   <div class="wf-delivery-receipt" ref={receiptArea} data-view={view()}>
+    <Show when={view()} fallback={<>
     <div>
      <p>{t('交付包含这一版获批文件和对应凭证。','The bundle contains the files and receipt for this approval.')}</p>
      <Show when={ready()} fallback={<p class="wf-receipt-feedback" role={failure()?'alert':'status'}>
@@ -211,8 +342,17 @@ export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;t
        <div><dt>{t('通过的测试用例','Passed test cases')}</dt><dd>{receipt().test_results.length}</dd></div>
       </dl>
       <div class="wf-delivery-verify">
-       <Show when={receipt().files.length}><button ref={fileTrigger} type="button" class="wf-link" onClick={openFiles}>
+       <Show when={receipt().files.length}><button ref={fileTrigger} type="button" class="wf-link" onClick={()=>openDetail('all')}>
         <WorkflowIcon name="list" size={15}/>{t('查看交付文件','View delivery files')}
+       </button></Show>
+       <Show when={required().size}><button ref={requiredTrigger} type="button" class="wf-link" onClick={()=>openDetail('required')}>
+        <WorkflowIcon name="check" size={15}/>{t('核对交付要求','Review delivery requirements')} · {required().size}
+       </button></Show>
+       <Show when={sources().length}><button ref={sourcesTrigger} type="button" class="wf-link" onClick={()=>openDetail('sources')}>
+        <WorkflowIcon name="history" size={15}/>{t('查看复用来源','View reused sources')} · {sources().length}
+       </button></Show>
+       <Show when={evidenceCount()}><button ref={evidenceTrigger} type="button" class="wf-link" onClick={()=>openDetail('evidence')}>
+        <WorkflowIcon name="check" size={15}/>{t('查看交付测试依据','View delivery test evidence')}
        </button></Show>
        <input type="file" accept=".zip,application/zip" ref={picker} hidden aria-label={t('选择交付 ZIP','Choose a delivery ZIP')}
         onChange={event=>{
@@ -243,18 +383,24 @@ export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;t
      </button>
      <Show when={ready()}>
       <button type="button" class="wf-primary" aria-disabled={busy()||bundling()||checking()} onClick={()=>void saveBundle()}>
-       <WorkflowIcon name="download" size={16}/>{t('下载交付包','Download bundle')}
+       <WorkflowIcon name="download" size={16}/>{p.historical?t('下载历史交付包','Download historical bundle'):t('下载交付包','Download bundle')}
       </button>
      </Show>
     </div>
     </div>
     </>}>
      <div class="wf-delivery-file-header">
-      <button type="button" class="wf-link" onClick={backToReceipt}><WorkflowIcon name="back" size={15}/>{t('返回凭证','Back to receipt')}</button>
-      <h3>{t('交付文件','Delivery files')}</h3>
+      <button type="button" class="wf-link" onClick={()=>view()==='source'?backToSources():backToReceipt()}>
+       <WorkflowIcon name="back" size={15}/>{view()==='source'?t('返回复用来源','Back to reused sources'):t('返回凭证','Back to receipt')}
+      </button>
+      <h3 ref={detailHeading} tabindex="-1">{view()==='source'?t('原审批','Original approval'):view()==='sources'?t('复用来源','Reused sources'):
+       view()==='evidence'?t('交付测试依据','Delivery test evidence'):view()==='required'?t('交付要求','Delivery requirements'):t('交付文件','Delivery files')}</h3>
      </div>
-     <input ref={fileSearch} type="search" aria-label={t('按路径或摘要查找','Find by path or digest')}
-      placeholder={t('按路径或摘要查找','Find by path or digest')} value={query()} onInput={event=>{
+     <Show when={view()==='evidence'} fallback={<>
+     <Show when={view()==='sources'||view()==='source'} fallback={<>
+     <input ref={fileSearch} type="search" aria-label={view()==='required'?t('按路径或需求编号查找','Find by path or requirement ID'):t('按路径或摘要查找','Find by path or digest')}
+      placeholder={view()==='required'?t('按路径或需求编号查找','Find by path or requirement ID'):t('按路径或摘要查找','Find by path or digest')}
+      value={query()} onInput={event=>{
        setQuery(event.currentTarget.value);setVisibleLimit(filePage);
        if(fileList)fileList.scrollTop=0;
       }}/>
@@ -264,6 +410,7 @@ export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;t
         <summary><WorkflowIcon name={entry.file.members?'box':'file'} size={16}/>
          <span class="wf-delivery-file-path">{entry.file.path}
           <Show when={entry.container}><small>{t('包内','Inside')} {entry.container}</small></Show>
+          <Show when={view()==='required'&&entry.requirements.length}><small>{entry.requirements.join(' · ')}</small></Show>
          </span>
          <small class="wf-delivery-file-size">{sizeFormat().format(entry.file.bytes)} B</small>
          <WorkflowIcon name="chevron" size={13}/>
@@ -275,6 +422,49 @@ export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;t
        <button type="button" class="wf-link wf-delivery-file-more" onClick={moreFiles}>{t('显示更多','Show more')}</button>
       </Show>
      </div>
+     </>}>
+      <div ref={sourceList} class="wf-delivery-file-list" hidden={view()!=='sources'}>
+       <For each={sources().slice(0,visibleLimit())}>{proof=><details>
+        <summary><WorkflowIcon name="history" size={16}/><span class="wf-delivery-file-path">{proof.used_by.node_name}
+         <small>{t('原审批','Source approval')} · {proof.source.approval_sha256.slice(0,12)}</small></span><WorkflowIcon name="chevron" size={13}/></summary>
+        <div class="wf-delivery-file-digest">
+         <small>{t('来源阶段','Source stage')} · {proof.source.node_name}</small>
+         <small>{t('来源运行','Source run')}</small><code>{proof.source.run_id}</code>
+         <small>{t('原审批摘要','Source approval SHA-256')}</small><code>{proof.source.approval_sha256}</code>
+         <Show when={proof.used_by.run_id!==p.run.id}>
+          <small>{t('复用方运行','Consuming run')}</small><code>{proof.used_by.run_id}</code>
+         </Show>
+         <small>{t('复用方审批摘要','Consuming approval SHA-256')}</small><code>{proof.used_by.approval_sha256}</code>
+        </div>
+        <button type="button" class="wf-link wf-delivery-source-link" onClick={event=>openSource(proof,event.currentTarget)}>
+         <WorkflowIcon name="file" size={15}/>{t('打开原审批','Open original approval')}
+        </button>
+       </details>}</For>
+       <Show when={visibleLimit()<sources().length}>
+        <button type="button" class="wf-link wf-delivery-file-more" onClick={moreFiles}>{t('显示更多','Show more')}</button>
+       </Show>
+      </div>
+      <Show when={view()==='source'}>
+       <div class="wf-delivery-source-content wf-planning-source">
+        <Show when={sourceApproval()} fallback={<Show when={sourceError()} fallback={
+         <p role="status">{t('正在读取原审批…','Reading the original approval…')}</p>
+        }>{message=><div class="wf-planning-retry">
+         <p class="wf-error" role="alert">{message()}</p>
+         <button type="button" class="wf-link" onClick={()=>void loadSource()}>{t('重试读取','Retry reading')}</button>
+        </div>}</Show>}>{approval=><PlanningApprovalContent source={approval()} t={t}/>}</Show>
+       </div>
+      </Show>
+     </Show>
+     </>}>
+      <div ref={fileList} class="wf-delivery-file-list wf-delivery-evidence">
+       <Show when={ready()}>{receipt=><WorkflowDeliveryEvidence receipt={receipt()} definition={p.run.definition} limit={visibleLimit()} t={t}
+        readObservation={(id,signal)=>stageApi.deliveryObservation(p.run,p.stage,receipt().delivery_approval_sha256,id,signal)}
+        observationAttachment={(id,file)=>stageApi.deliveryObservationAttachment(p.run,p.stage,receipt().delivery_approval_sha256,id,file)}/>}</Show>
+       <Show when={visibleLimit()<evidenceCount()}>
+        <button type="button" class="wf-link wf-delivery-file-more" onClick={moreFiles}>{t('显示更多','Show more')}</button>
+       </Show>
+      </div>
+     </Show>
     </Show>
    </div>
   </WorkflowDialog>

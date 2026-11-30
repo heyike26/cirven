@@ -1,9 +1,27 @@
 import {createSignal,onCleanup,Show} from 'solid-js';
-import {stageApi,type RunStage,type PlanningSource,type StageRun} from './stage-workflows';
+import {stageApi,type RunStage,type PlanningApproval,type PlanningSource,type StageRun} from './stage-workflows';
 import StageArtifact from './StageArtifact';
 import WorkflowDialog from './WorkflowDialog';
 
 type ReadState={status:'loading'}|{status:'failed';error:string}|{status:'ready';source:PlanningSource};
+
+export function PlanningApprovalContent(p:{source:PlanningApproval;needsReview?:boolean;t:(zh:string,en:string)=>string}){
+ return <>
+  <header>
+   <h3>{p.source.stage_name}</h3>
+   <p><span>{p.needsReview?p.t('需复核 · 只读','Needs review · Read-only'):
+    p.source.historical?p.t('历史审批 · 只读','Historical approval · Read-only'):p.t('已审核 · 只读','Approved · Read-only')}</span>
+    <time dateTime={p.source.approved_at}>{new Date(p.source.approved_at).toLocaleString(p.t('zh-CN','en'))}</time>
+    <code title={p.source.approval_sha256}>{p.source.approval_sha256.slice(0,12)}</code>
+   </p>
+  </header>
+  <StageArtifact stage={{artifact:p.source.artifact,source_urs:p.source.source_urs,source_clauses:p.source.source_clauses,
+    annotations:[],verified_evidence:[]}} kind={p.source.stage_kind} t={p.t} marking={false} editable={false}/>
+  <Show when={p.source.artifact.template_output}>{content=><details class="wf-planning-template">
+   <summary>{p.t('原审批文稿','Original approved document')}</summary><p>{content()}</p>
+  </details>}</Show>
+ </>;
+}
 
 export default function WorkflowPlanningSource(p:{
  run:StageRun;stage:RunStage;operation:string;t:(zh:string,en:string)=>string
@@ -51,20 +69,7 @@ export default function WorkflowPlanningSource(p:{
     }>{error=><div class="wf-planning-retry">
      <p class="wf-error" role="alert">{error()}</p>
      <button type="button" onClick={()=>void load()}>{p.t('重试读取','Retry reading')}</button>
-    </div>}</Show>}>{source=><>
-     <header>
-      <h3>{source().stage_name}</h3>
-      <p><span>{source().historical?p.t('历史审批 · 只读','Historical approval · Read-only'):p.t('已审核 · 只读','Approved · Read-only')}</span>
-       <time dateTime={source().approved_at}>{new Date(source().approved_at).toLocaleString(locale())}</time>
-       <code title={source().approval_sha256}>{source().approval_sha256.slice(0,12)}</code>
-      </p>
-     </header>
-     <StageArtifact stage={{artifact:source().artifact,source_urs:source().source_urs,annotations:[],verified_evidence:[]}}
-      kind={source().stage_kind} t={p.t} marking={false} editable={false}/>
-     <Show when={source().artifact.template_output}>{content=><details class="wf-planning-template">
-      <summary>{p.t('原审批文稿','Original approved document')}</summary><p>{content()}</p>
-     </details>}</Show>
-    </>}</Show>
+    </div>}</Show>}>{source=><PlanningApprovalContent source={source()} needsReview={!!p.stage.reuse_basis_issue} t={p.t}/>}</Show>
    </div>
   </WorkflowDialog>
  </>;
