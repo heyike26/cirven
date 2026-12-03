@@ -1,26 +1,42 @@
-<p align="center">
-  <img src="packages/branding/icon-256.png" width="76" height="76" alt="Cirven">
-</p>
-
 # Cirven
 
-Cirven 是面向工程项目的本地 AI 工作台。它把需求、方案、设计、开发和验收串在同一条工作流里，让工程师能沿需求编号回查设计依据、运行记录和验收证据。
+![Cirven. From requirements to delivery.](docs/screenshots/cirven-cover.png)
 
-## 工程工作流
+**A local-first Windows workbench for agent-assisted engineering.** Cirven keeps requirements, design decisions, implementation, and test evidence in one project. Review each step before work moves forward, and return from a delivered file to the requirement and test that support it.
 
-默认流程依次包含工程初始化、需求梳理、方案论证、测试用例、详细设计、开发、测试、交付。用户可配置每个阶段的工具与连接，并在当前阶段审阅结果、批注或继续对话。覆盖总览可以沿需求编号定位遗漏与待核证据。
+[**Download for Windows**](https://github.com/heyike26/cirven/releases) · [Getting started](docs/GETTING_STARTED.md) · [Build from source](#build-from-source) · [简体中文](README.zh-CN.md)
 
-![Cirven 测试阶段的覆盖总览，能筛选并定位未通过的需求](docs/screenshots/workflow-coverage.png)
+## An engineering workflow you can review
 
-| 验收证据 | 设计文件 |
+**Plan.** Capture the project constraints, turn requests into verifiable requirements, compare implementation options, and define test cases.
+
+**Build.** Turn approved decisions into a design and execution plan. Each stage can have its own conversation, inputs, and allowed tools. Add a note or annotate an output from the floating assistant.
+
+**Verify and deliver.** Follow requirement coverage through test outcomes and delivery files. Unresolved checks stay visible, and delivered archives can be checked against their receipts.
+
+![Cirven delivery stage showing an approved release package and its evidence](docs/screenshots/cirven-delivery.png)
+
+*Cirven running the default workflow with synthetic project data.*
+
+## Work where the project lives
+
+| Feature | How it fits |
 | --- | --- |
-| ![验收标准和检查证据](docs/screenshots/acceptance-evidence.png) | ![层级化的设计文件与预览](docs/screenshots/design-files.png) |
+| Daily workspace | Keep conversations, files, and drafts together outside a formal workflow. |
+| Floating assistant | Ask, review, or annotate while keeping the current workspace in view. |
+| Runtime choice | Configure OpenCode or Claude Code and a compatible model connection for the work you run. |
+| Local collaboration | Pair the optional VS Code companion with the desktop app. Use workflow stations to coordinate supported local bench tasks. |
+| Backup and recovery | Back up private state through the desktop maintenance tool and restore it to a separate installation for the same Windows user. |
 
-*截图来自包含合成工程数据的浏览器开发环境。*
+## Install
 
-## 从源码运行
+Download the **Windows x64 ZIP** and its checksum from [Releases](https://github.com/heyike26/cirven/releases). Extract the entire archive into a writable folder on **D:** or **E:**, then run `START_EEAS.cmd`. The ZIP includes Python 3.10 and Electron. Configure your model connection on first use.
 
-准备 Python 3.10 和 Node.js 22.22.2。以下命令适用于 Linux 或 WSL，从仓库根目录执行。
+The VS Code companion is a separate, optional `.vsix` asset. See the [installation and verification guide](docs/GETTING_STARTED.md) for details.
+
+## Build from source
+
+For the development web workbench on Linux or WSL, install Python 3.10 and Node.js 22.22.2 or later, then run the following from the repository root.
 
 ```bash
 python3.10 -m venv .venv
@@ -32,12 +48,4 @@ npm --prefix apps/agent-shell run build
 python -m apps.api serve
 ```
 
-打开 `http://127.0.0.1:8765/agent-shell/`。初次构建需要访问 GitHub、npm 和 PyPI。需要模型执行时，在工作台的「内核与连接」配置自己的 OpenCode 或 Claude Code 和模型服务。
-
-- [开发、调试与验证](docs/DEVELOPMENT.md)
-- [开发工具和依赖来源](docs/TOOLS.md)
-- [工作流审批与验证](docs/WORKFLOW_VERIFICATION.md)
-- [工程工作流设计](docs/ENGINEERING_WORKFLOW_HARNESS.zh-CN.md)
-- [第三方许可说明](NOTICE.md)
-
-本仓库发布源码。原生桌面目标为 Windows x64，此次公开快照的构建验证范围记录在[开发文档](docs/DEVELOPMENT.md)。
+Open `http://127.0.0.1:8765/agent-shell/`. The initial setup fetches pinned build inputs. [Development and tests](docs/DEVELOPMENT.md) · [Workflow verification](docs/WORKFLOW_VERIFICATION.md) · [Tooling](docs/TOOLS.md) · [Third-party notices](NOTICE.md)
