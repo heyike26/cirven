@@ -294,7 +294,7 @@ class OpenCodeBridge:
         from packages.adapters.opencode_support import support_environment
         return support_environment(environment)
 
-    async def _http(self, context, method, path, body=None, expected=200):
+    async def _http(self, context, method, path, body=None, expected=200, *, timeout=None):
         sequence = context.get("http_request_sequence", 0) + 1
         context["http_request_sequence"] = sequence
         pending = context.setdefault("http_inflight", {})
@@ -307,7 +307,9 @@ class OpenCodeBridge:
         try:
             with (context["workspace"] / "http-starts.jsonl").open("a", encoding="utf-8") as out:
                 out.write(canonical({**detail, "started_at": now()}) + "\n")
-            response = await context["client"].request(method, path, json=body)
+            client = context["client"]
+            options = {} if timeout is None else {"timeout": timeout}
+            response = await client.request(method, path, json=body, **options)
             raw = response.content
             observed = {**detail, "status": response.status_code,
                         "sha256": hashlib.sha256(raw).hexdigest(),

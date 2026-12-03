@@ -9,6 +9,9 @@ import re
 SCHEMA = 'cirven.durable-state-protocols.v1'
 SOURCE = 'native-experience-source.v1'
 PAUSE = 'native-experience-pause.v1'
+WORKFLOW_APPROVAL = 'stage-workflow-approval-authority.v1'
+WORKFLOW_FILE_CHECKS = 'stage-workflow-delivery-file-checks.v1'
+FILE_CHECK_EVIDENCE_FIELD = 'file_check_evidence_version'
 READERS = {
     SOURCE: ('packages/domain/experience_provenance.py',
              'packages/domain/native_capabilities.py',
@@ -17,6 +20,10 @@ READERS = {
     PAUSE: ('packages/domain/experience_controls.py',
             'packages/domain/native_capabilities.py',
             'packages/agent_sessions/experience_pending.py'),
+    WORKFLOW_APPROVAL: ('packages/dynamic_workflow/stage_runs.py',
+                        'apps/api/stage_workflows.py'),
+    WORKFLOW_FILE_CHECKS: ('packages/dynamic_workflow/stage_delivery.py',
+                           'packages/dynamic_workflow/stage_runs.py'),
 }
 
 

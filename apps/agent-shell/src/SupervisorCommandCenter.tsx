@@ -136,6 +136,8 @@ export default function SupervisorCommandCenter(props:SupervisorCommandCenterPro
       visible[index-1]?.role==='user'&&!visible[index-1].operation_id&&visible[index-1].text===localQuestion());
   };
   const count=()=>projection().counts.attention||projection().counts.running;
+  const displayCount=(value:number)=>value>99?'99+':value;
+  const activeCopy={dispatch:{symbol:'…',word:'dispatchShort'},reconnect:{symbol:'↻',word:'reconnectShort'},running:{symbol:'▸',word:'runningShort'}} as const;
   const selectedView=()=>{
     const selected=props.selectedOperation;if(!selected)return;
     let current={...selected,text_truncated:false};
@@ -150,13 +152,18 @@ export default function SupervisorCommandCenter(props:SupervisorCommandCenterPro
     return current;
   };
   const inputInspection=()=>props.askAdmission?blockedAdmission()?.operation_id:undefined;
-  return <div class="as-supervisor-command-center" data-tone={summary().tone}>
+  return <div class="as-supervisor-command-center" data-tone={summary().tone} data-mixed={!!summary().mixed}>
     <StudioPopover open={open()} onOpenChange={setOpen} label={text('label')} class="as-supervisor-command-popover" placement="bottom-start" initialFocus={()=>input}
       trigger={<button class="as-supervisor-command-trigger" type="button" aria-label={text('label')+' · '+summary().label+(summary().status?' · '+summary().status:'')+' · '+text('ask')} title={text('label')+' · '+summary().label+(summary().status?' · '+summary().status:'')} aria-haspopup="dialog" aria-expanded={open()} onClick={()=>setOpen(value=>!value)}>
         <span class="as-supervisor-command-dot" aria-hidden="true"/>
         <span class="as-supervisor-command-scope">{text('label')}</span>
-        <span class="as-supervisor-command-idle"><Show keyed when={JSON.stringify([summary().label,summary().status])}>{_key=><span class="as-supervisor-command-ticker"><span>{summary().label}</span><Show when={summary().status}><small>{summary().status}</small></Show></span>}</Show></span>
-        <span class="as-supervisor-command-compact">{text('label')}</span><Show when={count()}><span class="as-supervisor-command-count">{count()}</span></Show>
+        <Show when={summary().mixed} fallback={<>
+          <span class="as-supervisor-command-idle"><Show keyed when={JSON.stringify([summary().label,summary().status])}>{_key=><span class="as-supervisor-command-ticker"><span>{summary().label}</span><Show when={summary().status}><small>{summary().status}</small></Show></span>}</Show></span>
+          <span class="as-supervisor-command-compact">{text('label')}</span><Show when={count()}><span class="as-supervisor-command-count">{count()}</span></Show>
+        </>}>{active=><span class="as-supervisor-command-totals" aria-hidden="true">
+          <span data-total="attention"><span class="as-supervisor-total-symbol">!</span><strong>{displayCount(projection().counts.attention)}</strong><span class="as-supervisor-total-word">{text('attentionShort')}</span></span>
+          <span data-total="active"><span class="as-supervisor-total-symbol">{activeCopy[active()].symbol}</span><strong>{displayCount(projection().counts.running)}</strong><span class="as-supervisor-total-word">{text(activeCopy[active()].word)}</span></span>
+        </span>}</Show>
         <svg class="as-supervisor-command-icon" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3h10a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H8l-4 3v-3a2 2 0 0 1-2-2V5a2 2 0 0 1 3-2Z"/><path d="M6 8h.1M10 8h.1M14 8h.1"/></svg>
         <svg class="as-supervisor-command-chevron" viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg>
       </button>}>

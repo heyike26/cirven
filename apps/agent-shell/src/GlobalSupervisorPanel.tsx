@@ -1,6 +1,6 @@
 import {t as uiText,uiLocale} from './ui-language';
 import {createEffect,createMemo,createSignal,For,on,onCleanup,Show,untrack} from 'solid-js';
-import {GlobalSupervisorPanelModel,globalSupervisor,supervisorActivity,supervisorAlertStatus,supervisorCreatedAt,supervisorGroup,supervisorObservedAt,supervisorTaskContext,supervisorTaskIdentity,supervisorTaskStatus,
+import {GlobalSupervisorPanelModel,globalSupervisor,supervisorActivity,supervisorAlertLabel,supervisorAlertStatus,supervisorCreatedAt,supervisorGroup,supervisorObservedAt,supervisorTaskContext,supervisorTaskIdentity,supervisorTaskLabel,supervisorTaskStatus,
   type GlobalSupervisorClient,type SupervisorAlert,type SupervisorAlertGroup,type SupervisorGroup,type SupervisorPanelState,type SupervisorSnapshot,type SupervisorTask} from './global-supervisor';
 import './global-supervisor.css';
 
@@ -24,7 +24,7 @@ export default function GlobalSupervisorPanel(props:GlobalSupervisorPanelProps){
   const attentionMap=createMemo(()=>new Map(activity().attention.map(group=>[group.identity,group])));
   const filtered=createMemo(()=>{
     const value=search().trim().toLocaleLowerCase();
-    return (snapshot()?.tasks??[]).filter(task=>!value||[task.label,task.display_context?.project_label,task.display_context?.workspace_label].some(text=>text?.toLocaleLowerCase().includes(value)));
+    return (snapshot()?.tasks??[]).filter(task=>!value||[task.label,supervisorTaskLabel(task,uiLocale()),task.display_context?.project_label,task.display_context?.workspace_label].some(text=>text?.toLocaleLowerCase().includes(value)));
   });
   // Source creation dates can order tasks; repeated observation timestamps cannot establish completion order.
   const tasks=(group:SupervisorGroup)=>filtered().filter(task=>supervisorGroup(task)===group).sort((a,b)=>{
@@ -85,11 +85,11 @@ export default function GlobalSupervisorPanel(props:GlobalSupervisorPanelProps){
     const rows=createMemo(()=>new Map(eventProps.group.alerts.map(alert=>[alertIdentity(alert),alert])));
     return <div class="as-supervisor-events"><For each={eventProps.group.alerts.slice(0,limit()).map(alertIdentity)}>{identity=>{
       const alert=()=>rows().get(identity)!;
-      return <article class="as-supervisor-event"><div><strong>{supervisorAlertStatus(alert(),uiText)}</strong>
+      return <article class="as-supervisor-event"><div><strong>{supervisorAlertStatus(alert(),uiText,uiLocale())}</strong>
         <small>{uiText('记录于 {time}',{time:supervisorCreatedAt(alert().created_at,uiLocale())})}
           <Show when={alert().acknowledged}> · {uiText('已确认')}</Show></small></div>
         <Show when={eventProps.actionable&&(!alert().acknowledged||client.alertUnresolved(alert().alert_ref))}><button type="button" disabled={blocked()||client.alertUnresolved(alert().alert_ref)}
-          onClick={()=>void model.acknowledge(alert())} aria-label={uiText('确认提醒：')+alert().label}>
+          onClick={()=>void model.acknowledge(alert())} aria-label={uiText('确认提醒：')+supervisorAlertLabel(alert(),uiLocale())}>
           {client.alertUnresolved(alert().alert_ref)?uiText('待核对'):uiText('知道了')}</button></Show>
       </article>;
     }}</For><Show when={eventProps.group.alerts.length>limit()}><button type="button" class="as-supervisor-more" onClick={()=>setLimit(value=>value+20)}>{uiText('显示更多变化')}</button></Show></div>;
@@ -97,9 +97,9 @@ export default function GlobalSupervisorPanel(props:GlobalSupervisorPanelProps){
   function AlertGroup(groupProps:{group:SupervisorAlertGroup;important?:boolean}){
     const [open,setOpen]=createSignal(false);
     const task=()=>taskMap().get(groupProps.group.identity);
-    const statuses=()=>[...new Set(groupProps.group.alerts.map(alert=>client.alertUnresolved(alert.alert_ref)?uiText('确认结果待核对'):supervisorAlertStatus(alert,uiText)))];
+    const statuses=()=>[...new Set(groupProps.group.alerts.map(alert=>client.alertUnresolved(alert.alert_ref)?uiText('确认结果待核对'):supervisorAlertStatus(alert,uiText,uiLocale())))];
     return <details class={groupProps.important?'as-supervisor-important-group':'as-supervisor-history-group'} onToggle={event=>setOpen(event.currentTarget.open)}>
-      <summary><span class="as-supervisor-change-heading"><strong>{task()?.label??groupProps.group.alerts[0]?.label}</strong>
+      <summary><span class="as-supervisor-change-heading"><strong>{task()?supervisorTaskLabel(task()!,uiLocale()):supervisorAlertLabel(groupProps.group.alerts[0],uiLocale())}</strong>
         <span class="as-supervisor-change-count">{uiText('{count} 条变化',{count:groupProps.group.alerts.length})}</span></span>
         <Show when={task()}><TaskContext task={task()!}/></Show>
         <Show when={groupProps.important}><span class="as-supervisor-warning-status">{statuses().slice(0,3).join(' · ')}
@@ -124,10 +124,10 @@ export default function GlobalSupervisorPanel(props:GlobalSupervisorPanelProps){
       }
       if(identity.startsWith('limit:'))return <p class="as-supervisor-limit">{uiText('显示 50 项，可按名称或来源筛选。')}</p>;
       const task=()=>taskMap().get(identity)!;
-      return <button type="button" class="as-supervisor-task" disabled={!props.active} onClick={()=>void model.open(task())} title={task().label}
+      return <button type="button" class="as-supervisor-task" disabled={!props.active} onClick={()=>void model.open(task())} title={supervisorTaskLabel(task(),uiLocale())}
         onFocus={event=>{focusedTask={identity,element:event.currentTarget,group:supervisorGroup(task())};}}>
-        <span class="as-supervisor-task-heading"><span class="as-supervisor-task-label">{task().label}</span>
-          <span class="as-supervisor-task-status" data-category={supervisorGroup(task())}>{uiText(supervisorTaskStatus(task(),uiText))}</span></span>
+        <span class="as-supervisor-task-heading"><span class="as-supervisor-task-label">{supervisorTaskLabel(task(),uiLocale())}</span>
+          <span class="as-supervisor-task-status" data-category={supervisorGroup(task())}>{supervisorTaskStatus(task(),uiText,uiLocale())}</span></span>
         <TaskContext task={task()}/>
         <Show when={task().actual_error_code||task().validation_status==='FAILED'||task().validation_status==='PASSED'}><small>
           <Show when={task().actual_error_code}>{task().actual_error_code}</Show>

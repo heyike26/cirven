@@ -15,6 +15,25 @@
 .as-supervisor-command-trigger>svg,.as-supervisor-command-panel svg{flex:none;width:16px;height:16px;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round;fill:none}
 .as-supervisor-command-compact{display:none}
 .as-supervisor-command-trigger>.as-supervisor-command-icon{display:none}
+.as-supervisor-command-center[data-mixed=true]{container:supervisor-totals / inline-size}
+.as-supervisor-command-center[data-mixed=true] .as-supervisor-command-dot{display:none}
+.as-supervisor-command-totals{display:flex;flex:1;align-items:center;gap:8px;min-width:0}
+.as-supervisor-command-totals>[data-total]{display:inline-flex;min-width:0;align-items:center;gap:4px;border-radius:4px;padding:0 4px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.as-supervisor-command-totals>[data-total=attention]{background:color-mix(in srgb,var(--as-warning,#79591d) 12%,transparent)}
+.as-supervisor-command-totals>[data-total=active]{background:var(--as-overlay,#f0f1f1)}
+.as-supervisor-command-totals strong,.as-supervisor-total-symbol{flex:none}
+.as-supervisor-total-symbol{display:none}
+.as-supervisor-total-word{min-width:0;overflow:hidden;text-overflow:ellipsis}
+@container supervisor-totals (max-width:259px){
+  .as-supervisor-command-trigger>.as-supervisor-command-scope,.as-supervisor-total-word{display:none}
+  .as-supervisor-total-symbol{display:inline;font-weight:600}
+}
+@container supervisor-totals (max-width:120px){
+  .as-supervisor-command-trigger>.as-supervisor-command-chevron{display:none}
+  .as-supervisor-command-center[data-mixed=true] .as-supervisor-command-trigger{padding-inline:4px}
+  .as-supervisor-command-totals{gap:4px}
+  .as-supervisor-command-totals>[data-total]{gap:2px;padding-inline:2px}
+}
 .as-supervisor-command-popover.as-studio-popover{width:min(440px,calc(100vw - 32px));padding:0;border-radius:12px;max-height:min(560px,calc(100dvh - 64px));overflow:hidden;color:var(--as-ink,#36393c);background:var(--as-surface,#fff)}
 .as-supervisor-command-panel{box-sizing:border-box;display:flex;flex-direction:column;max-height:min(560px,calc(100dvh - 64px));min-height:0;padding:16px;gap:12px;-webkit-app-region:no-drag}
 .as-supervisor-command-panel>header{display:flex;align-items:center;gap:8px;flex:none}

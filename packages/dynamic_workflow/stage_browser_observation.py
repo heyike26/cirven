@@ -352,8 +352,15 @@ async function paintProof(contents, text, prepare, paint) {
   const masked = await capture(contents, paint, true, 224);
   const restored = await capture(contents, paint, false, 112);
   if (!original.equals(restored)) throw new Error('Unstable observation');
+  const originalDigest = digest(original);
+  const unchanged = original.equals(masked);
+  // Verified byte equality lets both unchanged captures share the original digest.
+  const frames = [originalDigest, unchanged ? originalDigest : digest(masked), originalDigest];
+  const observation = unchanged
+    ? {visible:false, changed_pixels:0, distinct_pixels:0, complete_runs:0}
+    : compare(original, masked, prepared.runs);
   return {page:prepared.page, text, viewport:[width, height],
-    frames:[original, masked, restored].map(digest), ...compare(original, masked, prepared.runs)};
+    frames, ...observation};
 }
 
 const setNetworkState = (debuggerApi, online) => debuggerApi.sendCommand('Network.overrideNetworkState',{

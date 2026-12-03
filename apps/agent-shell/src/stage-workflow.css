@@ -1,4 +1,4 @@
-.as-agent-content[data-stage-mode=true] > :not(.as-agent-header,.wf-studio,.as-error-bar,.as-notice,.as-conversation-organization-status){display:none!important}
+.as-agent-content[data-stage-mode=true] > :not(.as-agent-header,.wf-studio,.as-global-activity,.as-error-bar,.as-notice,.as-conversation-organization-status){display:none!important}
 .as-agent-content[data-stage-mode=true] > :is(.as-error-bar,.as-notice,.as-conversation-organization-status){
  position:absolute;z-index:11;inset-inline:12px;inset-block-start:60px;inset-block-end:auto;
  inline-size:min(540px,calc(100% - 24px));max-block-size:40%;margin:0 auto;overflow:auto;overscroll-behavior:contain;animation:none

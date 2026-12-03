@@ -37,6 +37,13 @@ def migrate_through(tmp_path, monkeypatch):
 
 
 @pytest.fixture
+def isolated_bench_state(tmp_path, monkeypatch):
+    root = tmp_path / "station-state"
+    monkeypatch.setenv("CIRVEN_BENCH_STATE_DIR", str(root))
+    return root
+
+
+@pytest.fixture
 def client(tmp_path):
     settings = Settings(tmp_path, port=8765)
     with TestClient(create_app(settings), base_url=settings.origin) as client:

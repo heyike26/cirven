@@ -1,12 +1,12 @@
 import {createEffect,createSignal,For,onCleanup,Show} from 'solid-js';
 import {
  stageApi,type CoverageActionProof,type CoverageCriterion,type CoverageImplementationKind,
- type CoverageImplementationLink,type CoverageQuery,type CoverageReport,type CoverageResult,type CoverageTarget,
+ type CoverageImplementationLink,type CoverageQuery,type CoverageRecoveryTarget,type CoverageReport,type CoverageResult,type CoverageTarget,
 } from './stage-workflows';
 import {WorkflowIcon} from './WorkflowIcon';
 
 type Tr=(zh:string,en:string)=>string;
-export type CoverageReading={expanded:string[];link?:string;top:number};
+export type CoverageReading={expanded:string[];link?:string;top:number;criterion?:number;criterionRow?:string};
 const implementationGroups:Record<CoverageImplementationKind,[string,string]> = {
  alternatives:['三级方案','Detailed decisions'],design:['详细设计','Detailed design'],development:['开发回执','Implementation receipts'],
 };
@@ -28,6 +28,8 @@ const scenarioPaths:Record<string,[string,string]>={
 
 export default function WorkflowCoverage(p:{
  origin:CoverageQuery;revision:number;t:Tr;onTarget:(target:CoverageTarget,reading:CoverageReading)=>void;
+ onRecovery:(row:string,index:number,target:CoverageRecoveryTarget,reading:CoverageReading)=>void;
+ onReload:()=>void;
  error?:string;restore?:CoverageReading;
 }){
  const [report,setReport]=createSignal<CoverageReport>();
@@ -57,6 +59,17 @@ export default function WorkflowCoverage(p:{
    if(!root.isConnected)return;
    const body=root.closest<HTMLElement>('.wf-dialog-body');
    if(body)body.scrollTop=reading.top;
+   if(reading.criterion!==undefined){
+    const identity=JSON.stringify([reading.criterionRow??p.origin.row_id,'criterion',reading.criterion]);
+    const section=[...root.querySelectorAll<HTMLDetailsElement>('.wf-coverage-criteria details[data-coverage-group]')]
+     .find(item=>item.dataset.coverageGroup===identity);
+    const heading=section?.querySelector<HTMLElement>('summary');
+    if(section&&heading){
+     section.open=true;
+     heading.focus({preventScroll:true});
+     heading.scrollIntoView({block:'nearest',behavior:'instant'});
+    }
+   }
    const button=[...root.querySelectorAll<HTMLButtonElement>('[data-coverage-link]')]
     .find(element=>element.dataset.coverageLink===reading.link);
    if(button){
@@ -78,14 +91,21 @@ export default function WorkflowCoverage(p:{
  const caseLabel=(item:{approved:boolean;review_required?:boolean})=>item.review_required?p.t('用例待复核','Case needs review'):
   item.approved?p.t('用例已审核','Case approved'):p.t('用例待审核','Case awaiting approval');
  const implementationLabel=(link:CoverageImplementationLink)=>p.t(...linkStatus[link.review_required?'review_required':link.status]);
+ function readAt(link:string):CoverageReading{
+  return {expanded:[...root.querySelectorAll<HTMLDetailsElement>('details[data-coverage-group][open]')]
+   .map(element=>element.dataset.coverageGroup!),link,top:root.closest<HTMLElement>('.wf-dialog-body')?.scrollTop??0};
+ }
+ function reloadCoverage(){
+  const focus=root.querySelector<HTMLElement>('.wf-coverage-criteria details[open] > summary')??
+   root.closest('dialog')?.querySelector<HTMLButtonElement>('.wf-dialog-heading button');
+  focus?.focus({preventScroll:true});
+  p.onReload();
+  setRetry(n=>n+1);
+ }
  function Target(props:{value:CoverageTarget;link?:string}){
   const link=()=>props.link??JSON.stringify([props.value.stage_session_id,props.value.operation_id,props.value.row_id]);
   return <button class="wf-coverage-target" data-coverage-link={link()} type="button"
-   onClick={()=>p.onTarget(props.value,{
-    expanded:[...root.querySelectorAll<HTMLDetailsElement>('details[data-coverage-group][open]')]
-      .map(element=>element.dataset.coverageGroup!),
-    link:link(),top:root.closest<HTMLElement>('.wf-dialog-body')?.scrollTop??0,
-   })}>
+   onClick={()=>p.onTarget(props.value,readAt(link()))}>
    <span><span class="wf-index-id">{props.value.row_id}</span><strong>{props.value.title}</strong>
     <small>{props.value.stage_name}<Show when={report()?.historical||props.value.version>1}> · v{props.value.version}</Show></small>
    </span><WorkflowIcon name="arrow" size={16}/>
@@ -164,13 +184,25 @@ export default function WorkflowCoverage(p:{
        </li>;
       }}</For></ul>
      </Show>
+     <Show when={criterion.recovery_stages?.length}>
+      <div class="wf-criterion-recovery"><For each={criterion.recovery_stages}>{target=>{
+       const link=JSON.stringify([group,'recovery',target.phase,target.node_id,target.stage_session_id]);
+       const name=criterion.recovery_stages!.some(other=>other.node_id!==target.node_id&&
+        other.stage_name===target.stage_name)?target.stage_name+' ('+target.node_id+')':target.stage_name;
+       return <button type="button" class="wf-link" data-coverage-link={link}
+        onClick={()=>p.onRecovery(props.row,criterion.index,target,{...readAt(link),criterion:criterion.index,criterionRow:props.row})}>
+        <span>{target.phase==='cases'?p.t('打开用例','Open cases'):p.t('打开测试','Open testing')} · {name}</span>
+        <WorkflowIcon name="arrow" size={14}/>
+       </button>;
+      }}</For></div>
+     </Show>
     </details>;
    }}</For>
   </section>;
  }
  return <div class="wf-coverage" ref={root}>
   <Show when={p.error||error()}><p class="wf-error" role="alert">{p.error||error()}
-   <Show when={error()}><button type="button" onClick={()=>setRetry(n=>n+1)}>{p.t('重读覆盖','Reload coverage')}</button></Show></p></Show>
+   <button type="button" onClick={reloadCoverage}>{p.t('重读覆盖','Reload coverage')}</button></p></Show>
   <Show when={report()} fallback={<Show when={!error()}><p role="status">{p.t('正在读取需求覆盖…','Loading requirement coverage…')}</p></Show>}>{value=>
    <>
     <Show when={value().sources.length}><section class="wf-coverage-sources">

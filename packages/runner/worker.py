@@ -21,8 +21,8 @@ class WorkerLock:
         if self.path.is_symlink():
             raise ValueError("Worker lock must not be a symlink")
         stream = self.path.open("a+b")
-        stream.seek(0)
-        if stream.read(1) == b"":
+        stream.seek(0, os.SEEK_END)
+        if stream.tell() == 0:
             stream.write(b"0")
             stream.flush()
         stream.seek(0)

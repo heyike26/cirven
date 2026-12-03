@@ -20,6 +20,8 @@ type ApprovalVersion={run_id:string;node_id:string;node_name:string;stage_sessio
 type PlanningSource={used_by:ApprovalVersion;source:ApprovalVersion&{artifact_sha256:string;input_approvals:string[]}};
 type SourceRead={status:'loading'}|{status:'error';message:string}|{status:'ready';approval:DeliveryPlanningSource};
 type Verification={status:'match'|'mismatch'|'error';text:string};
+type DigestRead={status:'loading'}|{status:'error';message:string}|{status:'ready';sha:string};
+type DetailMode='all'|'required'|'sources'|'evidence'|'digest';
 
 const chunkBytes=1024**2;
 const filePage=32;
@@ -71,14 +73,17 @@ function matchingReference(ref:DeliveryBundleReference,run:string,approval:strin
   Number.isSafeInteger(ref.bytes)&&ref.bytes>0&&Array.isArray(ref.sha256_chunks)&&
   ref.sha256_chunks.length===Math.ceil(ref.bytes/chunkBytes)&&ref.sha256_chunks.every(sha=>typeof sha==='string'&&/^[a-f0-9]{64}$/.test(sha));
 }
+async function hexSha256(bytes:ArrayBuffer){
+ const hash=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
+ return Array.from(hash,byte=>byte.toString(16).padStart(2,'0')).join('');
+}
 async function matchesFile(file:File,reference:DeliveryBundleReference,signal:AbortSignal){
  if(file.size!==reference.bytes)return false;
  for(const [index,expected] of reference.sha256_chunks.entries()){
   if(signal.aborted)return false;
   const offset=index*chunkBytes;
   const bytes=await file.slice(offset,offset+chunkBytes).arrayBuffer();
-  const hash=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
-  if(Array.from(hash,byte=>byte.toString(16).padStart(2,'0')).join('')!==expected)return false;
+  if(await hexSha256(bytes)!==expected)return false;
  }
  return !signal.aborted;
 }
@@ -90,16 +95,18 @@ export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;h
  const [bundling,setBundling]=createSignal(false),[actionError,setActionError]=createSignal('');
  const [checking,setChecking]=createSignal(false),[verification,setVerification]=createSignal<Verification>();
  const [retryFile,setRetryFile]=createSignal<File>();
- const [view,setView]=createSignal<'all'|'required'|'sources'|'source'|'evidence'>(),[query,setQuery]=createSignal(''),[visibleLimit,setVisibleLimit]=createSignal(filePage);
+ const [view,setView]=createSignal<DetailMode|'source'>(),[query,setQuery]=createSignal(''),[visibleLimit,setVisibleLimit]=createSignal(filePage);
+ const [digestRead,setDigestRead]=createSignal<DigestRead>(),[digestFeedback,setDigestFeedback]=createSignal('');
  const [sourceTarget,setSourceTarget]=createSignal<PlanningSource>(),[sourceRead,setSourceRead]=createSignal<SourceRead>();
  let receiptArea:HTMLDivElement|undefined,fileTrigger:HTMLButtonElement|undefined,requiredTrigger:HTMLButtonElement|undefined;
  let sourcesTrigger:HTMLButtonElement|undefined,detailHeading:HTMLHeadingElement|undefined;
- let evidenceTrigger:HTMLButtonElement|undefined;
+ let evidenceTrigger:HTMLButtonElement|undefined,digestTrigger:HTMLButtonElement|undefined;
  let fileSearch:HTMLInputElement|undefined;
  let sourceList:HTMLDivElement|undefined,sourceOpener:HTMLButtonElement|undefined,sourceScroll=0,openedVersion='';
  let fileList:HTMLDivElement|undefined, overviewScroll=0;
  let controller:AbortController|undefined,bundleRequest:AbortController|undefined,checkRequest:AbortController|undefined;
- let sourceRequest:AbortController|undefined;
+ let sourceRequest:AbortController|undefined,digestRequest:AbortController|undefined;
+ let receiptProof:Promise<string|undefined>|undefined;
  let picker:HTMLInputElement|undefined,verifyEntry:HTMLButtonElement|undefined;
  const t=p.t;
  const required=createMemo(()=>new Map((ready()?.required_deliverables??[])
@@ -122,8 +129,10 @@ export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;h
   p.stage.approval_sha256,p.stage.status]);
  const sourceApproval=()=>{const result=sourceRead();return result?.status==='ready'?result.approval:undefined;};
  const sourceError=()=>{const result=sourceRead();return result?.status==='error'?result.message:undefined;};
+ const digestValue=()=>{const result=digestRead();return result?.status==='ready'?result.sha:undefined;};
+ const digestError=()=>{const result=digestRead();return result?.status==='error'?result.message:undefined;};
  createEffect(()=>{if(open()&&currentVersion()!==openedVersion)close();});
- onCleanup(()=>{controller?.abort();bundleRequest?.abort();checkRequest?.abort();sourceRequest?.abort();});
+ onCleanup(()=>{controller?.abort();bundleRequest?.abort();checkRequest?.abort();sourceRequest?.abort();digestRequest?.abort();});
 
  function reportEvidenceLoss(error:unknown){
   if(error instanceof ApiError&&(error.status===409||error.status===404))p.onEvidenceStatus?.(false);
@@ -148,6 +157,7 @@ export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;h
       !validPlanningSources(receipt.planning_sources)||receipt.test_results.some(result=>!Array.isArray(result?.checks))||
       !validDeliveryEvidence(receipt))
     throw Error(t('返回的凭证与这一版交付不一致。','The receipt belongs to a different delivery.'));
+   receiptProof=hexSha256(bytes).catch(()=>undefined);
    setReady(receipt);
    p.onEvidenceStatus?.(true);
    if(download)saveDownload(new Blob([bytes],{type:'application/json'}),sha,'json');
@@ -171,7 +181,7 @@ export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;h
   checkRequest=undefined;
   setOpen(false);setReady(undefined);setFailure('');setBusy(false);setBundling(false);setActionError('');
   setChecking(false);setRetryFile(undefined);setVerification(undefined);
-  resetSource();
+  resetSource();resetDigest();receiptProof=undefined;
   setView(undefined);setQuery('');setVisibleLimit(filePage);
  }
  function resetSource(){
@@ -220,21 +230,70 @@ export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;h
    (trigger?.isConnected?trigger:detailHeading)?.focus({preventScroll:true});
   });
  }
- function openDetail(mode:'all'|'required'|'sources'|'evidence'){
+ function openDetail(mode:DetailMode){
   const body=receiptArea?.closest('.wf-dialog-body');
   overviewScroll=body?.scrollTop??0;
   setView(mode);
-  queueMicrotask(()=>{if(open()&&view()===mode)(mode==='all'||mode==='required'?fileSearch:detailHeading)?.focus({preventScroll:true});});
+  queueMicrotask(()=>{
+   if(!open()||view()!==mode)return;
+   if(mode==='digest'&&body)body.scrollTop=0;
+   (mode==='all'||mode==='required'?fileSearch:detailHeading)?.focus({preventScroll:true});
+  });
  }
  function backToReceipt(){
   const previous=view();
+  if(previous==='digest')resetDigest();
   setView(undefined);setQuery('');setVisibleLimit(filePage);
   queueMicrotask(()=>{
    if(!open()||view())return;
    const body=receiptArea?.closest('.wf-dialog-body');
    if(body)body.scrollTop=overviewScroll;
-   (previous==='sources'?sourcesTrigger:previous==='evidence'?evidenceTrigger:previous==='required'?requiredTrigger:fileTrigger)?.focus({preventScroll:true});
+   (previous==='sources'?sourcesTrigger:previous==='evidence'?evidenceTrigger:previous==='digest'?digestTrigger:previous==='required'?requiredTrigger:fileTrigger)?.focus({preventScroll:true});
   });
+ }
+ function resetDigest(){
+  digestRequest?.abort();
+  digestRequest=undefined;
+  setDigestRead(undefined);setDigestFeedback('');
+ }
+ async function readDigest(){
+  const run=p.run,stage=p.stage,approval=stage.approval_sha256,version=openedVersion;
+  if(!approval||ready()?.delivery_approval_sha256!==approval||view()!=='digest'||digestRequest)return;
+  const request=digestRequest=new AbortController();
+  const active=()=>!request.signal.aborted&&open()&&view()==='digest'&&version===currentVersion();
+  setDigestFeedback('');setDigestRead({status:'loading'});
+  try{
+   const proof=await receiptProof;
+   if(!active())return;
+   if(!proof)throw Error(t('此窗口无法核对凭证摘要。','This window could not verify the receipt digest.'));
+   const reference=await stageApi.deliveryBundleReference(run,stage,approval,request.signal);
+   if(!active())return;
+   if(!matchingReference(reference,run.id,approval)||reference.receipt_sha256!==proof)
+    throw Error(t('核验依据与此审核版本不一致。','The reference belongs to a different approval.'));
+   const hash=reference.archive_sha256;
+   if(!hash||!sha256(hash))
+    throw Error(t('未取得此版 ZIP 的整包摘要。','The SHA-256 for this ZIP is unavailable.'));
+   setDigestRead({status:'ready',sha:hash});
+  }catch(error){
+   if(active()){
+    reportEvidenceLoss(error);
+    setDigestRead({status:'error',message:error instanceof Error?error.message:
+     t('暂时无法读取 ZIP 摘要。','Could not read the ZIP digest.')});
+   }
+  }finally{
+   if(digestRequest===request)digestRequest=undefined;
+  }
+ }
+ async function copyDigest(){
+  const current=digestRead();
+  if(current?.status!=='ready')return;
+  let copied=false;
+  try{
+   await navigator.clipboard.writeText(current.sha);
+   copied=true;
+  }catch{/* Keep the read-only digest available for manual copying. */}
+  if(view()==='digest'&&digestRead()===current)setDigestFeedback(copied?t('已复制摘要','Digest copied'):
+   t('请选中摘要后手动复制。','Select the digest and copy it manually.'));
  }
  function moreFiles(){
   const start=visibleLimit();
@@ -246,7 +305,7 @@ export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;h
   try{
    const link=document.createElement('a');
    link.href=url;
-   link.download='cirven-delivery-'+approval.slice(0,12)+'.'+extension;
+   link.download=deliveryName(approval,extension);
    link.click();
   }finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
  }
@@ -321,6 +380,7 @@ export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;h
    if(checkRequest===request){checkRequest=undefined;setChecking(false);}
   }
  }
+ const deliveryName=(approval:string,extension:'json'|'zip')=>'cirven-delivery-'+approval.slice(0,12)+'.'+extension;
  const receiptTitle=()=>p.historical?t('历史交付凭证','Historical delivery receipt'):t('交付凭证','Delivery receipt');
  return <>
   <button type="button" class="wf-receipt-entry" data-historical={p.historical||undefined} aria-haspopup="dialog" onClick={event=>{
@@ -362,6 +422,9 @@ export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;h
        <button ref={verifyEntry} type="button" class="wf-link" aria-disabled={busy()||checking()||bundling()} onClick={()=>{
         if(!busy()&&!checking()&&!bundling())picker?.click();
        }}><WorkflowIcon name="check" size={15}/>{t('核验本机 ZIP','Verify a local ZIP')}</button>
+       <button ref={digestTrigger} type="button" class="wf-link" aria-disabled={busy()||checking()||bundling()} onClick={()=>{
+        if(!busy()&&!checking()&&!bundling()){openDetail('digest');void readDigest();}
+       }}><WorkflowIcon name="file" size={15}/>{t('查看 ZIP 摘要','View ZIP digest')}</button>
        <Show when={retryFile()}>{file=><button type="button" class="wf-link" aria-disabled={busy()||checking()||bundling()} onClick={()=>{
         verifyEntry?.focus({preventScroll:true});void checkBundle(file());
        }}>
@@ -394,8 +457,36 @@ export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;h
        <WorkflowIcon name="back" size={15}/>{view()==='source'?t('返回复用来源','Back to reused sources'):t('返回凭证','Back to receipt')}
       </button>
       <h3 ref={detailHeading} tabindex="-1">{view()==='source'?t('原审批','Original approval'):view()==='sources'?t('复用来源','Reused sources'):
-       view()==='evidence'?t('交付测试依据','Delivery test evidence'):view()==='required'?t('交付要求','Delivery requirements'):t('交付文件','Delivery files')}</h3>
+       view()==='evidence'?t('交付测试依据','Delivery test evidence'):view()==='digest'?t('ZIP 整包摘要','ZIP SHA-256'):view()==='required'?t('交付要求','Delivery requirements'):t('交付文件','Delivery files')}</h3>
      </div>
+     <Show when={view()==='digest'}>
+      <div class="wf-delivery-source-content wf-delivery-archive-digest">
+        <Show when={digestRead()?.status==='loading'}><p role="status">{t('正在核对本版 ZIP 摘要…','Verifying the digest for this ZIP…')}</p></Show>
+        <Show when={digestError()}>{message=><>
+         <p role="alert">{message()}</p>
+         <button type="button" class="wf-link" onClick={()=>{
+          detailHeading?.focus({preventScroll:true});void readDigest();
+         }}>{t('重试读取','Retry reading')}</button>
+        </>}</Show>
+        <Show when={digestValue()}>{digest=><>
+         <p class="wf-delivery-digest-name">{deliveryName(ready()!.delivery_approval_sha256,'zip')}</p>
+         <div class="wf-delivery-digest-value"><small>SHA-256</small>
+          <code tabindex="0" onFocus={event=>{
+           const selection=window.getSelection();
+           if(!selection)return;
+           const range=document.createRange();
+           range.selectNodeContents(event.currentTarget);
+           selection.removeAllRanges();selection.addRange(range);
+          }}>{digest()}</code>
+         </div>
+         <button type="button" class="wf-link" onClick={()=>void copyDigest()}>{t('复制摘要','Copy digest')}</button>
+         <p class="wf-delivery-digest-copy" role="status">{digestFeedback()}</p>
+         <p>{t('此摘要对应本页下载的 ZIP。可与独立凭证一起通过可信途径交给收件人。',
+          'This digest matches the ZIP downloaded from this receipt. Share it and the separate receipt through a trusted channel.')}</p>
+        </>}</Show>
+      </div>
+     </Show>
+     <Show when={view()!=='digest'}>
      <Show when={view()==='evidence'} fallback={<>
      <Show when={view()==='sources'||view()==='source'} fallback={<>
      <input ref={fileSearch} type="search" aria-label={view()==='required'?t('按路径或需求编号查找','Find by path or requirement ID'):t('按路径或摘要查找','Find by path or digest')}
@@ -464,6 +555,7 @@ export default function WorkflowDeliveryReceipt(p:{run:StageRun;stage:RunStage;h
         <button type="button" class="wf-link wf-delivery-file-more" onClick={moreFiles}>{t('显示更多','Show more')}</button>
        </Show>
       </div>
+     </Show>
      </Show>
     </Show>
    </div>

@@ -21,9 +21,7 @@ from PIL import Image, ImageGrab, ImageStat
 from packages.adapters.desktop_current_context import Win32CurrentWindowSource
 from packages.adapters.windows_desktop_region import _sha, surface_reference
 from packages.adapters.windows_native_window_host import HANDLE, DWORD, RECT, frame_png
-from packages.domain.local_workspaces import canonical, sha
-from packages.domain.paths import resolve_data_path
-from packages.domain.store import InvalidInput
+from packages.domain.canonical_json import canonical, sha
 
 MAX_PIXELS = 16_000_000
 MAX_BYTES = 16 * 1024 * 1024
@@ -133,6 +131,11 @@ class ReadonlyWindowFrameLedger:
         self.lock = threading.RLock()
 
     def _path(self, ident, name):
+        # The one-shot capture child only reads and writes its private job.
+        # Historical path resolution and the document store belong to the host.
+        from packages.domain.paths import resolve_data_path
+        from packages.domain.store import InvalidInput
+
         if not re.fullmatch('[0-9a-f]{32}', ident) or name not in {'frame.png', 'proof.json', 'observation.json'}:
             _fail('EXACT_PRIVATE_FRAME_ID_REQUIRED')
         if any(p.is_symlink() for p in (self.data, *self.data.parents)):

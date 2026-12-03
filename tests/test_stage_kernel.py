@@ -1098,3 +1098,514 @@ def test_stage_question_uses_real_kernel_without_granting_stage_tools(tmp_path,m
         generations=[v for v in seen if v['authorized']]
         assert generations and all(not v["tools"] for v in generations)
         assert files.operation_receipts(ctx)==[]
+
+
+def test_workflow_dialogue_reuses_kernel_with_separate_operations(client, monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from test_stage_workflow_runs import ROOT, action, define, node, ok, sample, scope, start
+
+    binary = settings.bundled("opencode")
+    if not binary:
+        pytest.skip("No pinned OpenCode executable")
+    monkeypatch.setenv("CIRVEN_STAGE_TEST_KEY", "test-local")
+    monkeypatch.setattr(kernel, "TIME_LIMIT", 55)
+    state = client.app.state
+    service = state.workflow_dialogue_runtime
+    request = service._request
+    prompts, sessions = [], []
+    preparing, continue_prepare = Event(), Event()
+
+    def model(body):
+        user, = (message["content"] for message in body["messages"] if message["role"] == "user")
+        if isinstance(user, list):
+            user = "".join(part["text"] for part in user)
+        prompts.append(json.loads(user[user.index('{"annotation":'):]))
+        return "核对后的只读答复。"
+
+    def observe(method, path, data=None, **options):
+        if method == "GET" and path == "/agent":
+            preparing.set()
+            assert continue_prepare.wait(10)
+        result = request(method, path, data, **options)
+        if method == "POST" and path == "/session":
+            sessions.append(result["id"])
+        if method == "POST" and path.endswith("/message") and "丢失回包" in data["parts"][0]["text"]:
+            import httpx
+            raise httpx.ReadTimeout("The gateway ran, but its transport result was lost")
+        return result
+
+    monkeypatch.setattr(service, "_request", observe)
+    state.stage_workflows.executor = lambda ctx: {"artifact": sample("仅属当前工程")}
+    with local_gateway(model) as (url, seen):
+        route = dict(endpoint=url + "/v1", model="cirven-stage-qa", credential_env="CIRVEN_STAGE_TEST_KEY", allow_http=False)
+        settings.save_route(tmp_path, "opencode", 0, route)
+
+        def prepare(label):
+            parent = scope(client, label)
+            definition = define(client, parent, [node("A"), node("B", ["A"])], name=label)
+            run = start(client, parent, definition["id"], op="start-" + label)
+            run = ok(action(client, parent, run, "execute-" + label, "execute"))
+            child = dict(parent, conversation_id=run["stages"][0]["stage_session_id"])
+            return ROOT + "/runs/" + run["id"], child
+
+        def ask(item, op, question, node_id="A"):
+            path, child = item
+            result = ok(client.post(path + "/dialogue", json={**child, "node_id": node_id, "operation_id": op, "question": question}))
+            stage = next(stage for stage in result["stages"] if stage["node_id"] == node_id)
+            return next(row for row in stage["dialogue"] if row["id"] == op)
+
+        first = prepare("first")
+        other = prepare("other")
+        path, child = first
+        payload = {**child, "node_id": "A"}
+        before = ok(client.get(path, params=child))
+        assert client.post(path + "/dialogue-prepare", json={**payload, "node_id": "B"}).status_code == 409
+        assert ok(client.post(path + "/dialogue-prepare", json=payload)) == {"status": "preparing"}
+        try:
+            assert preparing.wait(60)
+            prepared_owner, = service.owned_processes
+            assert ok(client.post(path + "/dialogue-prepare", json=payload)) == {"status": "preparing"}
+            other_path, other_child = other
+            assert ok(client.post(other_path + "/dialogue-prepare",
+                                  json={**other_child, "node_id": "A"})) == {"status": "busy"}
+            assert ok(client.get(path, params=child)) == before
+            assert not seen and not sessions
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                answer = pool.submit(ask, first, "qa-one", "只看一号项目。")
+                try:
+                    deadline = time.monotonic() + 8
+                    while not service._waiting_for_prepare and time.monotonic() < deadline:
+                        time.sleep(.01)
+                    assert service._waiting_for_prepare and not seen
+                finally:
+                    continue_prepare.set()
+                turn = answer.result(timeout=60)
+        finally:
+            continue_prepare.set()
+        assert turn["status"] == "answered", turn
+        original, = service.owned_processes
+        assert original is prepared_owner and len(sessions) == 1
+        assert ok(client.post(path + "/dialogue-prepare", json=payload)) == {"status": "ready"}
+        assert ask(first, "qa-two", "查核已有结论。")["status"] == "answered"
+        assert service.owned_processes == (original,)
+        assert [row["history"] for row in prompts] == [[], [{"question":"只看一号项目。","answer":"核对后的只读答复。"}]]
+        reviewed = ok(client.get(path, params=child))
+        upstream = reviewed["stages"][0]["artifact"]
+        next_stage = ok(action(client, child, reviewed, "approve-first", "approve"))
+        downstream = dict(child, conversation_id=next_stage["stages"][1]["stage_session_id"])
+        assert downstream != child and next_stage["active_node_id"] == "B"
+        state.stage_workflows.executor = lambda ctx: {"artifact": sample("仅属第二阶段")}
+        next_stage = ok(action(client, downstream, next_stage, "execute-B", "execute"))
+        assert ok(client.post(path + "/dialogue-prepare", json={**downstream, "node_id":"B"})) == {"status":"ready"}
+        later = ask((path, downstream), "qa-next", "核对第二阶段的成果。", "B")
+        assert later["status"] == "answered" and service.owned_processes == (original,)
+        assert prompts[-1]["history"] == [] and prompts[-1]["artifact"] == sample("仅属第二阶段")
+        assert prompts[-1]["approved_inputs"] == {"custom":upstream}
+        assert request("GET", "/session") == []
+        assert ok(client.get(path, params=downstream))["stages"][1]["dialogue"][-1]["id"] == "qa-next"
+        assert ask(other, "qa-three", "只看另一项目。")["status"] == "answered"
+        assert original.poll() is not None
+        second, = service.owned_processes
+        assert second is not original and prompts[-1]["history"] == []
+        assert ask(other, "qa-lost", "丢失回包")["status"] == "failed"
+        assert second.poll() is not None and not service.owned_processes
+        assert ask(other, "qa-lost", "丢失回包")["status"] == "failed"
+        assert len(seen) == len(prompts) == len(set(sessions)) == 5
+        assert all(row["authorized"] and not row["tools"] for row in seen)
+        settings.save_route(tmp_path, "opencode", 1, route)
+        assert ok(client.post(path + "/dialogue-prepare", json=payload)) == {"status": "unavailable"}
+        stale = ask(first, "qa-stale", "用已改路由的旧阶段。")
+        assert stale["status"] == "failed" and "变更" in stale["error"]
+        assert len(seen) == 5
+        fresh = prepare("fresh")
+        assert ask(fresh, "qa-five", "保留在原项目中。")["status"] == "answered"
+        final_owner, = service.owned_processes
+        receipt = client.portal.call(state.owner_shutdown.close)
+        assert receipt["status"] == "CLOSED", receipt
+        owner = next(row for row in receipt["outcomes"] if row["owner_kind"] == "WORKFLOW_DIALOGUE")
+        assert owner["stopped_process_count"] == 1 and final_owner.poll() is not None
+        path, child = fresh
+        saved = ok(client.get(path, params=child))
+        assert saved["stages"][0]["dialogue"][0]["answer"] == "核对后的只读答复。"
+        assert len(seen) == 6 and len(set(sessions)) == 6
+
+
+def test_parallel_workflow_consultation_keeps_its_own_warm_process(client, monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from test_stage_workflow_runs import ROOT, action, define, node, ok, sample, scope, start
+
+    if not settings.bundled("opencode"):
+        pytest.skip("No pinned OpenCode executable")
+    monkeypatch.setenv("CIRVEN_STAGE_TEST_KEY", "test-local")
+    monkeypatch.setattr(kernel, "TIME_LIMIT", 170)
+    state = client.app.state
+    service = state.workflow_dialogue_runtime
+    arrived, release = Event(), Event()
+    messages = []
+
+    def model(body):
+        user, = [message["content"] for message in body["messages"] if message["role"] == "user"]
+        if isinstance(user, list):
+            user = "".join(part["text"] for part in user)
+        data = json.loads(user[user.index('{"annotation":'):])
+        messages.append(data)
+        if data["question"] == "A 等待现场确认":
+            assert data["artifact"]["summary"] == "只属于项目 A" and data["history"] == []
+            arrived.set()
+            assert release.wait(120)
+            return "A 的现场确认完成。"
+        assert data["artifact"]["summary"] == "只属于项目 B"
+        return "按 B 的已审条目处理。"
+
+    def stage_for(label):
+        state.stage_workflows.executor = lambda ctx: {"artifact": sample("只属于项目 " + label)}
+        parent = scope(client, "parallel-" + label)
+        definition = define(client, parent, [node("A")], name="parallel-" + label)
+        run = start(client, parent, definition["id"], op="start-parallel-" + label)
+        run = ok(action(client, parent, run, "execute-parallel-" + label, "execute"))
+        return ROOT + "/runs/" + run["id"], {
+            **parent, "conversation_id": run["stages"][0]["stage_session_id"], "node_id": "A",
+        }
+
+    def ask(case, operation, question):
+        path, target = case
+        data = ok(client.post(path + "/dialogue", json={**target, "operation_id": operation, "question": question}))
+        return next(item for item in data["stages"][0]["dialogue"] if item["id"] == operation)
+
+    with local_gateway(model) as (url, seen):
+        settings.save_route(tmp_path, "opencode", 0, dict(
+            endpoint=url + "/v1", model="parallel-local", credential_env="CIRVEN_STAGE_TEST_KEY", allow_http=False))
+        first, second = stage_for("A"), stage_for("B")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(ask, first, "wait-a", "A 等待现场确认")
+            try:
+                assert arrived.wait(95)
+                primary, = service.owned_processes
+                path, target = second
+                assert ok(client.post(path + "/dialogue-prepare", json=target)) == {"status": "busy"}
+                assert len(service.owned_processes) == 1
+                reply = ask(second, "ask-b", "B 首次核对")
+                assert reply["status"] == "answered" and not pending.done()
+                main, parallel = service.owned_processes
+                assert main is primary and parallel.pid != primary.pid
+                assert ok(client.post(path + "/dialogue-prepare", json=target)) == {"status": "ready"}
+                assert ask(second, "ask-b", "B 首次核对") == reply
+                assert ask(second, "follow-b", "B 继续核对")["status"] == "answered"
+                assert service.owned_processes == (primary, parallel) and not pending.done()
+                assert [row["history"] for row in messages] == [
+                    [], [], [{"question": "B 首次核对", "answer": "按 B 的已审条目处理。"}],
+                ]
+                assert len(seen) == 3 and all(row["authorized"] and not row["tools"] for row in seen)
+            finally:
+                release.set()
+            assert pending.result(timeout=20)["answer"] == "A 的现场确认完成。"
+        receipt = client.portal.call(state.owner_shutdown.close)
+        owner = next(row for row in receipt["outcomes"] if row["owner_kind"] == "WORKFLOW_DIALOGUE")
+        assert receipt["status"] == "CLOSED" and owner["stopped_process_count"] == 2
+        assert primary.poll() is not None and parallel.poll() is not None
+
+
+def test_workflow_tool_free_execution_keeps_review_ready(client, monkeypatch, tmp_path):
+    from test_stage_workflow_runs import ROOT, action, define, node, ok, sample, scope, start
+
+    if not settings.bundled("opencode"):
+        pytest.skip("No pinned OpenCode executable")
+    monkeypatch.setenv("CIRVEN_STAGE_TEST_KEY", "test-local")
+    monkeypatch.setattr(kernel, "TIME_LIMIT", 60)
+    state = client.app.state
+    transport = state.workflow_dialogue_runtime
+    actual_request = transport._request
+    approved, downstream = sample("采样范围"), sample("显示验证")
+    calls, sessions = [], []
+
+    def observe(method, path, body=None, **options):
+        if method == "POST" and path.endswith(("/message", "/prompt_async")):
+            sessions.append(path.split("/")[2])
+        return actual_request(method, path, body, **options)
+
+    def model(body):
+        user, = [message["content"] for message in body["messages"] if message["role"] == "user"]
+        if isinstance(user, list):
+            user = "".join(part["text"] for part in user)
+        if '{"annotation":' in user:
+            data = json.loads(user[user.index('{"annotation":'):])
+            assert data["history"] == [] and data["artifact"] == approved
+            assert data["question"] == "核对第一阶段的采样范围"
+            calls.append("consult")
+            return "已核对采样范围。"
+        data = json.loads(user[user.index('{"annotations":'):])
+        assert "核对第一阶段的采样范围" not in user
+        if not data["approved_artifacts"]:
+            calls.append("execute-A")
+            return approved
+        assert data["approved_artifacts"] == {"custom": approved}
+        calls.append("execute-B")
+        return downstream
+
+    monkeypatch.setattr(transport, "_request", observe)
+    with local_gateway(model) as (url, seen):
+        settings.save_route(tmp_path, "opencode", 0, dict(
+            endpoint=url + "/v1", model="review-local", credential_env="CIRVEN_STAGE_TEST_KEY", allow_http=False))
+        parent = scope(client, "tool-free")
+        definition = define(client, parent, [node("A"), node("B", ["A"])], name="tool-free")
+        run = start(client, parent, definition["id"], op="tool-free-start")
+        entry = ROOT + "/runs/" + run["id"]
+        child = {**parent, "conversation_id": run["stages"][0]["stage_session_id"]}
+        run = ok(action(client, child, run, "tool-free-execute-A", "execute"))
+        stage = run["stages"][0]
+        assert stage["status"] == "review" and stage["artifact"] == approved, stage
+        owner, = transport.owned_processes
+        target = {**child, "node_id": "A"}
+        assert ok(client.post(entry + "/dialogue-prepare", json=target)) == {"status": "ready"}
+        run = ok(client.post(entry + "/dialogue", json={
+            **target, "operation_id": "tool-free-look", "question": "核对第一阶段的采样范围",
+        }))
+        assert run["stages"][0]["dialogue"][-1]["answer"] == "已核对采样范围。"
+        run = ok(action(client, child, run, "tool-free-approve-A", "approve"))
+        child = {**parent, "conversation_id": run["stages"][1]["stage_session_id"]}
+        original = run
+        run = ok(action(client, child, original, "tool-free-execute-B", "execute"))
+        stage = run["stages"][1]
+        assert stage["status"] == "review" and stage["artifact"] == downstream, stage
+        assert ok(action(client, child, original, "tool-free-execute-B", "execute")) == run
+        assert calls == ["execute-A", "consult", "execute-B"]
+        assert len(set(sessions)) == len(seen) == 3
+        assert all(row["authorized"] and not row["tools"] for row in seen)
+        assert transport.owned_processes == (owner,) and actual_request("GET", "/session") == []
+        receipt = client.portal.call(state.owner_shutdown.close)
+        assert receipt["status"] == "CLOSED" and owner.poll() is not None
+
+
+def test_workflow_tool_free_stop_during_cold_start_does_not_send(client, monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event
+
+    from test_stage_workflow_runs import action, define, node, ok, scope, start
+
+    if not settings.bundled("opencode"):
+        pytest.skip("No pinned OpenCode executable")
+    monkeypatch.setenv("CIRVEN_STAGE_TEST_KEY", "test-local")
+    spawned, release = Event(), Event()
+    processes = []
+    launch = kernel._kernel_process
+
+    @contextmanager
+    def observe(args, **options):
+        with launch(args, **options) as process:
+            processes.append(process)
+            spawned.set()
+            assert release.wait(15)
+            yield process
+
+    monkeypatch.setattr(kernel, "_kernel_process", observe)
+    with local_gateway() as (url, seen):
+        settings.save_route(tmp_path, "opencode", 0, dict(
+            endpoint=url + "/v1", model="stop-local", credential_env="CIRVEN_STAGE_TEST_KEY", allow_http=False))
+        parent = scope(client, "stop-cold")
+        definition = define(client, parent, [node("A")], name="stop-cold")
+        run = start(client, parent, definition["id"], op="stop-cold-start")
+        child = {**parent, "conversation_id": run["stages"][0]["stage_session_id"]}
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(action, client, child, run, "cold-work", "execute")
+            try:
+                assert spawned.wait(15) and not seen
+                stopped = ok(action(client, child, run, "cold-stop-request", "stop", {"operation_id": "cold-work"}))
+                assert stopped["stages"][0]["stop_request"]["status"] == "requested"
+            finally:
+                release.set()
+            completed = ok(pending.result(timeout=12))
+        stage = completed["stages"][0]
+        assert stage["stop_request"]["status"] == "stopped" and stage["artifact"] is None
+        assert len(processes) == 1 and processes[0].poll() is not None and not seen
+        assert ok(action(client, child, run, "cold-work", "execute")) == completed
+
+
+def test_workflow_warm_feedback_preserves_execution_and_stop_receipts(client, monkeypatch, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from test_stage_workflow_runs import ROOT, action, define, node, ok, sample, scope, start
+
+    if not settings.bundled("opencode"):
+        pytest.skip("No pinned OpenCode executable")
+    monkeypatch.setenv("CIRVEN_STAGE_TEST_KEY", "test-local")
+    monkeypatch.setattr(kernel, "TIME_LIMIT", 35)
+    state = client.app.state
+    actual_executor = state.stage_workflows.executor
+    transport = state.workflow_dialogue_runtime
+    original, proposed = sample("旧成果"), sample("已按补充要求修订")
+    entered, release = Event(), Event()
+    writes, prompts, engine_errors = [], [], []
+    request = transport._request
+
+    def observe(method, path, body=None, **options):
+        if method == "POST" and path.endswith("/prompt_async"):
+            writes.append(path)
+        try:
+            result = request(method, path, body, **options)
+            if method == "POST" and path.endswith("/prompt_async") and len(writes) == 1:
+                import httpx
+                raise httpx.ReadTimeout("The original engine accepted the prompt, but the acknowledgement was lost")
+            return result
+        except Exception as exc:
+            engine_errors.append((method, path.rsplit("/",1)[-1], type(exc).__name__, str(exc)))
+            raise
+
+    def model(body):
+        user, = (item["content"] for item in body["messages"] if item["role"] == "user")
+        if isinstance(user, list):
+            user = "".join(part["text"] for part in user)
+        prompt = json.loads(user[user.index('{"annotations":'):])
+        prompts.append(prompt)
+        if len(prompts) == 2:
+            entered.set()
+            assert release.wait(20)
+        return proposed
+
+    monkeypatch.setattr(transport, "_request", observe)
+    with local_gateway(model) as (url, seen):
+        settings.save_route(tmp_path, "opencode", 0, dict(
+            endpoint=url+"/v1", model="feedback-local", credential_env="CIRVEN_STAGE_TEST_KEY", allow_http=False))
+        parent = scope(client, "feedback")
+        define(client, parent, [node("A")], name="feedback")
+        run = start(client, parent, "feedback", op="feedback-run")
+        state.stage_workflows.executor = lambda ctx: {"artifact":original}
+        run = ok(action(client, parent, run, "feedback-seed", "execute"))
+        path = ROOT+"/runs/"+run["id"]
+        child = {**parent, "conversation_id":run["stages"][0]["stage_session_id"]}
+        state.stage_workflows.executor = lambda ctx: {"questions":["采集频率是多少？"]}
+        run = ok(action(client, child, run, "feedback-clarify", "execute"))
+        assert run["stages"][0]["status"] == "needs_input"
+        prepare = {**child, "node_id":"A"}
+        assert ok(client.post(path+"/dialogue-prepare", json=prepare)) == {"status":"preparing"}
+        worker, = transport.owned_threads
+        worker.join(75)
+        assert not worker.is_alive() and not seen
+        assert ok(client.post(path+"/dialogue-prepare", json=prepare)) == {"status":"ready"}
+        owned, = transport.owned_processes
+        state.stage_workflows.executor = actual_executor
+        run = ok(action(client, child, run, "feedback-answer", "supplement", {"text":"以 1 Hz 采集。"}))
+        run = ok(action(client, child, run, "feedback-write", "execute"))
+        stage = run["stages"][0]
+        assert stage["status"] == "review" and stage["artifact"] == proposed, (
+            stage.get("error"), engine_errors, len(seen), len(writes))
+        assert stage["follow_ups"][0]["processed_by"] == "feedback-write"
+        assert prompts[0]["user_inputs"]["user_input"]["stage_follow_ups"] == ["以 1 Hz 采集。"]
+        assert transport.owned_processes == (owned,) and len(writes) == len(seen) == 1
+        records = path+"/stages/A/execution-record"
+        completed = ok(client.get(records, params={**child,"operation_id":"feedback-write"}))
+        assert completed["status"] == "review" and not completed["live"]
+
+        run = ok(action(client, child, run, "feedback-stop-answer", "supplement", {"text":"另外说明采集端。"}))
+        with ThreadPoolExecutor(max_workers=1) as queue:
+            pending = queue.submit(action, client, child, run, "feedback-stop-work", "execute")
+            try:
+                assert entered.wait(15)
+                stopped = ok(action(client, child, run, "feedback-stop-request", "stop",
+                                    {"operation_id":"feedback-stop-work"}))
+                assert stopped["stages"][0]["stop_request"]["status"] == "requested"
+                final = ok(pending.result(timeout=12))
+                stage = final["stages"][0]
+                assert stage["stop_request"]["status"] == "stopped" and stage["artifact"] == proposed
+                assert not stage["follow_ups"][-1].get("processed_by")
+                assert not transport.owned_processes and owned.poll() is not None
+                assert len(seen) == len(set(writes)) == 2 and all(row["authorized"] and not row["tools"] for row in seen)
+                assert ok(action(client, child, run, "feedback-stop-work", "execute")) == final
+                assert len(seen) == 2
+                record = ok(client.get(records, params={**child,"operation_id":"feedback-stop-work"}))
+                assert record["status"] == "stopped" and not record["live"]
+            finally:
+                release.set()
+
+
+def test_workflow_private_server_requires_reviewed_platform_and_executable(monkeypatch):
+    from types import SimpleNamespace
+
+    from packages.adapters.opencode_profile import CLI_SHA, VERSION
+    from packages.dynamic_workflow import stage_dialogue_runtime as dialogue
+
+    approved = "9a735720499bfaed8fc62db6f45123aebff929f33af885038068e8068da51cf5"
+    scope = ("project", "run", "A", "conversation")
+    context = {"kernel": "opencode", "_dialogue_scope": scope}
+    for platform, digest, expected in (
+        ("nt", CLI_SHA["nt"], VERSION),
+        ("nt", approved, "1.19.6"),
+        ("nt", "0" * 64, None),
+        ("posix", approved, None),
+        ("posix", CLI_SHA["posix"], VERSION),
+    ):
+        monkeypatch.setattr(dialogue, "os", SimpleNamespace(name=platform))
+        pin = {"executable_sha256": digest, "version": "arbitrary"}
+        assert dialogue.DialogueRuntime._reviewed_version({**context, "policy_pin": pin}) == expected
+    assert dialogue.DialogueRuntime._reviewed_version({**context, "policy_pin": {}}) is None
+    assert dialogue.DialogueRuntime._reviewed_version({**context, "kernel": "claude-code"}) is None
+    assert dialogue.DialogueRuntime._reviewed_version({**context, "_dialogue_scope": None}) is None
+
+
+def test_workflow_dialogue_does_not_send_after_an_unconfirmed_reservation_cleanup(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from packages.adapters.opencode_profile import CLI_SHA
+    from packages.dynamic_workflow.stage_dialogue_runtime import DialogueRuntime
+
+    service = DialogueRuntime(tmp_path)
+    scope = ("project", "run", "B", "child-b")
+    pin = {"executable_sha256":CLI_SHA[os.name]}
+    context = {"kernel":"opencode", "_dialogue_scope":scope, "policy_pin":pin}
+    binary, route = tmp_path/"kernel", {"model":"test"}
+    service._identity = service._binding(context, binary, route)
+    service._process = SimpleNamespace(poll=lambda: None)
+    service._reserved_session = (("project", "run", "A", "child-a"), "ses_previous")
+    service._sessions.add("ses_previous")
+    calls = []
+
+    def refuse_cleanup(method, path):
+        calls.append((method, path))
+        return False
+
+    monkeypatch.setattr(kernel, "_validated_runtime", lambda current: (binary, route))
+    monkeypatch.setattr(service, "_request", refuse_cleanup)
+    with pytest.raises(ValueError, match="空会话未确认回收"):
+        service.answer(context, "Never send the next-stage prompt")
+    assert calls == [("DELETE", "/session/ses_previous")]
+    assert not service.owned_processes and not service._sessions
+
+
+def test_workflow_dialogue_idle_timeout_reaps_its_owned_process(tmp_path):
+    from contextlib import ExitStack
+    from packages.adapters.opencode_profile import CLI_SHA
+    from packages.dynamic_workflow.stage_dialogue_runtime import DialogueRuntime
+
+    service = DialogueRuntime(tmp_path)
+    scope = {"kernel":"opencode", "_dialogue_scope":("project", "run", "A", "stage"),
+             "policy_pin":{"executable_sha256":CLI_SHA[os.name]}}
+    with service._lock:
+        # A second admitted operation cannot borrow the busy stage's instance.
+        assert service.answer(scope, "Never sent by this owner") is None
+    # Another stage cannot claim the instance between preparation releasing its
+    # lock and the admitted question acquiring it.
+    service._waiting_for_prepare = True
+    try:
+        assert service.answer(scope, "Never claim an admitted turn's reservation") is None
+    finally:
+        service._waiting_for_prepare = False
+    with ExitStack() as resources:
+        process = resources.enter_context(kernel._kernel_process(
+            [sys.executable, "-c", "import time; time.sleep(30)"], station=False,
+        ))
+        service._process = process
+        service._resources = resources.pop_all()
+        service.idle_seconds = .05
+        try:
+            assert process.poll() is None
+            service._idle()
+            deadline = time.monotonic() + 10
+            while service.owned_processes and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert not service.owned_processes and process.poll() is not None
+        finally:
+            assert service.close() == {"status":"CLOSED"}

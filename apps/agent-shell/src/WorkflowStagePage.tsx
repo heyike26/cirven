@@ -14,8 +14,11 @@ import type {AmbiguousInputKind,DeliveryRecheckIssue,DeliveryTestAttachment,Foll
 import WorkflowReworkForm,{type ReworkDraft} from './WorkflowReworkForm';
 import WorkflowReworkEvidence from './WorkflowReworkEvidence';
 import WorkflowHardwareReadback,{WorkflowDeviceTransition} from './WorkflowHardwareReadback';
+import WorkflowSimulatorEvidence from './WorkflowSimulatorEvidence';
 import WorkflowRevisionDiff from './WorkflowRevisionDiff';
+import WorkflowConnectorRetry from './WorkflowConnectorRetry';
 import WorkflowImprovement,{hasImprovementSource} from './WorkflowImprovement';
+import WorkflowBench from './WorkflowBench';
 import WorkflowManualChecks,{benchPayload,manualActions,type ManualAction,type ManualDraft} from './WorkflowManualChecks';
 import type {ManualFileUpload} from './workflow-manual-files';
 import {WorkflowIcon} from './WorkflowIcon';
@@ -39,7 +42,8 @@ const inputConflictTitles:Record<AmbiguousInputKind,[string,string]>={
 };
 
 type Tr=(zh:string,en:string)=>string;
-type Draft={input:Record<string,string>;template?:StageTemplate|null;mark?:Mark;basis?:string;comment?:string;note?:string;followUp?:string;followUpType?:FollowUpType;followUpEdit?:string;question?:string;questionAnnotation?:string;questionFollowUp?:string;manual?:Record<string,ManualDraft>;rework?:ReworkDraft;reworkEdit?:string;originalChange?:OriginalRequirementDraft;sourceReview?:SourceReview;sourceReviewEdit?:string;followUpReview?:FollowUpReview;followUpReviewEdit?:string};
+type ClarificationAssumption={basis_sha256:string;text:string};
+type Draft={input:Record<string,string>;template?:StageTemplate|null;mark?:Mark;basis?:string;comment?:string;note?:string;followUp?:string;followUpType?:FollowUpType;followUpEdit?:string;question?:string;questionAnnotation?:string;questionFollowUp?:string;manual?:Record<string,ManualDraft>;rework?:ReworkDraft;reworkEdit?:string;originalChange?:OriginalRequirementDraft;sourceReview?:SourceReview;sourceReviewEdit?:string;followUpReview?:FollowUpReview;followUpReviewEdit?:string;clarificationAssumption?:ClarificationAssumption};
 const topics=[
  ['background','项目背景','Project background'],['development_constraints','开发约束','Development constraints'],
  ['build_environment','编译环境','Build environment'],['runtime_environment','执行环境','Runtime environment'],
@@ -95,8 +99,57 @@ export default function WorkflowStagePage(p:{
  }
  onCleanup(()=>deliveryStatusRequest?.abort());
  const [recheckBasis,setRecheckBasis]=createSignal<{
-  revision:number;sha256?:string;items:NonNullable<StageRun['approval_recheck']>;submitted?:boolean;
+  revision:number;sha256?:string;items:NonNullable<StageRun['approval_recheck']>;error?:string;
  }>();
+ const [recheckRefresh,setRecheckRefresh]=createSignal<'idle'|'loading'|'failed'>('idle');
+ let recheckRequest:AbortController|undefined;
+ let recheckScroll:HTMLDivElement|undefined;
+ onCleanup(()=>recheckRequest?.abort());
+ const currentRecheck=()=>({
+  revision:p.run.revision,sha256:p.run.approval_recheck_sha256,items:reviewRecheck()??[],
+ });
+ const recheckIsStale=()=>{
+  const basis=recheckBasis();
+  return !!basis&&(basis.revision!==p.run.revision||basis.sha256!==p.run.approval_recheck_sha256);
+ };
+ const recheckAction=()=>{
+  const basis=recheckBasis();
+  if(!basis)return 'close';
+  if(recheckIsStale()||basis.error||basis.items.some(item=>item.reason==='unavailable'))return 'refresh';
+  return basis.items.length?'reopen':'close';
+ };
+ const recheckBusy=()=>p.busy||workflowRunning()||recheckRefresh()==='loading';
+ function closeRecheck(){
+  recheckRequest?.abort();
+  recheckRequest=undefined;
+  batch(()=>{setRecheckBasis(undefined);setRecheckRefresh('idle');});
+ }
+ async function refreshRecheck(){
+  const old=recheckBasis();
+  if(!old||!p.onRecheckInputs||recheckBusy())return;
+  const request=recheckRequest=new AbortController();
+  setRecheckRefresh('loading');
+  const read=await p.onRecheckInputs(request.signal);
+  if(request.signal.aborted||recheckRequest!==request||recheckBasis()!==old)return;
+  recheckRequest=undefined;
+  if(!read){setRecheckRefresh('failed');return;}
+  batch(()=>{setRecheckBasis(currentRecheck());setRecheckRefresh('idle');});
+  if(recheckScroll)recheckScroll.scrollTop=0;
+ }
+ function actOnRecheck(){
+  const basis=recheckBasis();
+  if(!basis||recheckBusy())return;
+  const action=recheckAction();
+  if(action==='close'){closeRecheck();return;}
+  if(action==='refresh'){void refreshRecheck();return;}
+  const submitted={...basis,error:undefined};
+  setRecheckBasis(submitted);
+  void p.onAction('revise',{recheck_stale:true,recheck_sha256:basis.sha256},undefined,{
+   revision:basis.revision,onFailure:message=>{
+    if(recheckBasis()===submitted)setRecheckBasis({...submitted,error:message});
+   },
+  });
+ }
  let scopeCheckRequest:AbortController|undefined;
  onCleanup(()=>scopeCheckRequest?.abort());
  const [sourceReviewTarget,setSourceReviewTarget]=createSignal<string>();
@@ -105,6 +158,9 @@ export default function WorkflowStagePage(p:{
  let stopTrigger:HTMLButtonElement|undefined,stoppedRecord:HTMLButtonElement|undefined,stopHadFocus=false;
  const [draftError,setDraftError]=createSignal('');
  function restore():Draft{try{const s=localStorage.getItem(storageKey);if(s){const parsed=JSON.parse(s);if(!parsed.input||typeof parsed.input!=='object')throw Error();
+  const assumption=parsed.clarificationAssumption;
+  if(assumption&&(typeof assumption.basis_sha256!=='string'||!/^[a-f0-9]{64}$/.test(assumption.basis_sha256)||
+    typeof assumption.text!=='string'||assumption.text.length>1000))delete parsed.clarificationAssumption;
   const change=parsed.originalChange;
   if(change&&(typeof change.id!=='string'||typeof change.before!=='string'||typeof change.text!=='string'||
     typeof change.reason!=='string'||typeof change.remove!=='boolean')){
@@ -130,11 +186,11 @@ export default function WorkflowStagePage(p:{
   return parsed;}}catch{setDraftError(p.t('此节点的本机草稿无法读取。','This stage’s local draft could not be read.'));}
   return {input:Object.fromEntries(Object.entries(p.stage.user_input??{}).filter((x):x is [string,string]=>typeof x[1]==='string'))};}
  const purposeName=createUniqueId();
- type Panel='tools'|'settings'|'input'|'activity'|'basis'|'execution'|'comments'|'rework'|'manual';
+ type Panel='tools'|'settings'|'input'|'activity'|'basis'|'execution'|'comments'|'rework'|'manual'|'bench';
  const [panel,setPanel]=createSignal<Panel|null>(null),[compactTools,setCompactTools]=createSignal(false);
  const [panelFromTools,setPanelFromTools]=createSignal(false);
  let toolsButton:HTMLButtonElement|undefined;
- const panelLabels:Record<Panel,[string,string]>={tools:['本步工具','Stage tools'],settings:['本步配置','Stage settings'],input:['阶段输入与模板','Stage inputs and template'],activity:['笔记与执行记录','Notes and activity'],basis:['本步依据','Approved inputs'],execution:['本次执行记录','Execution record'],comments:['审核批注','Review comments'],rework:['返回开发返工','Return to development'],manual:['人工实测','Manual observations']};
+ const panelLabels:Record<Panel,[string,string]>={tools:['本步工具','Stage tools'],settings:['本步配置','Stage settings'],input:['阶段输入与模板','Stage inputs and template'],activity:['笔记与执行记录','Notes and activity'],basis:['本步依据','Approved inputs'],execution:['本次执行记录','Execution record'],comments:['审核批注','Review comments'],rework:['返回开发返工','Return to development'],manual:['人工实测','Manual observations'],bench:['台架联调','Bench coordination']};
  const [recordTarget,setRecordTarget]=createSignal<string>(),[executionRecord,setExecutionRecord]=createSignal<ExecutionRecord>();
  const [recordError,setRecordError]=createSignal('');
  const [recordRetry,retryRecord]=createSignal(0);
@@ -498,7 +554,7 @@ export default function WorkflowStagePage(p:{
  const activePolicy=()=>policy()??p.stage.config;
  function canSavePolicy(){
   if(!editable())return false;
-  if(p.stage.status==='failed')return true;
+  if(p.stage.status==='failed'||p.stage.status==='needs_input')return true;
   const next=policy(),saved=p.stage.config;
   if(!next)return false;
   if(next.kernel!==saved.kernel||next.max_subagents!==saved.max_subagents)return true;
@@ -571,7 +627,57 @@ export default function WorkflowStagePage(p:{
   }
  }
  type ConnectorAcknowledgement={operation_id:string|null;evidence_ids:string[]};
- const [retryPrompt,setRetryPrompt]=createSignal<{ack:ConnectorAcknowledgement;annotationIds?:string[]}>();
+ const [retryPrompt,setRetryPrompt]=createSignal<{ack:ConnectorAcknowledgement;annotationIds?:string[];assumption?:ClarificationAssumption}>();
+ const clarification=()=>p.stage.clarification;
+ const [clarificationError,setClarificationError]=createSignal('');
+ const [waitMinutes,setWaitMinutes]=createSignal('60');
+ const [waitMode,setWaitMode]=createSignal<'declared'|'model'>('declared');
+ const waitModeName=createUniqueId();
+ const waitPlan=()=>p.stage.clarification_wait;
+ const activeWait=()=>waitPlan()?.state==='waiting'?waitPlan():undefined;
+ const waitingDuration=()=>{
+  const value=Number(waitMinutes());
+  return Number.isSafeInteger(value)&&value>=1&&value<=10080?value*60:undefined;
+ };
+ let waitNotice:HTMLDivElement|undefined,waitDisclosure:HTMLElement|undefined;
+ const showDeadline=(seconds:number)=>new Date(seconds*1000).toLocaleString(p.t('zh-CN','en'));
+ async function editWait(next:'schedule'|'cancel'){
+  const choice=clarificationDraft(),wait=activeWait(),duration=waitingDuration(),basis=clarification();
+  const scheduling=next==='schedule';
+  const mode=waitMode();
+  if(scheduling?(!basis||!duration||!!wait||mode==='declared'&&!choice?.text.trim()):!wait)return;
+  setClarificationError('');
+  const payload=scheduling?{basis_sha256:basis!.basis_sha256,wait_seconds:duration,mode,
+   ...(mode==='declared'?{assumption:choice!.text}:{})}:{id:wait!.id};
+  if(await p.onAction(scheduling?'schedule_clarification':'cancel_clarification',payload,undefined,
+      {revision:p.run.revision,onFailure:setClarificationError})&&!disposed){
+   queueMicrotask(()=>{
+    const target=scheduling?waitNotice:waitDisclosure;
+    const body=target?.closest<HTMLElement>('.wf-dialog-body');
+    if(!target?.isConnected||!body)return;
+    const bounds=target.getBoundingClientRect(),frame=body.getBoundingClientRect();
+    body.scrollTop+=bounds.top<frame.top?bounds.top-frame.top:
+     Math.max(0,bounds.bottom-frame.bottom+8);
+    target.focus({preventScroll:true});
+   });
+  }
+ }
+ const clarificationDraft=()=>{
+  const value=draft().clarificationAssumption;
+  return value?.basis_sha256===clarification()?.basis_sha256?value:undefined;
+ };
+ const clarificationReady=()=>{
+  const current=clarification();
+  if(!current||current.follow_up_ids.length)return true;
+  const fields=['answer',...(p.node.kind==='init'?topics.map(topic=>topic[0]):
+   p.node.kind==='requirements'&&!p.stage.original_urs?['ur']:[])];
+  const normalized=(value:unknown)=>typeof value==='string'?value.trim().replace(/\s+/g,' '):'';
+  const changed=fields.filter(key=>Object.hasOwn(draft().input,key)&&
+   normalized(draft().input[key])!==normalized(p.stage.user_input[key]));
+  return changed.some(key=>!!normalized(draft().input[key]))||
+   changed.length===0&&current.recorded_input_fields.length>0;
+ };
+ createEffect(()=>{if(!feedbackOpen())setClarificationError('');});
  const pendingConnectors=()=>p.stage.connector_retry?.evidence??[];
  const retryAcknowledgement=createMemo(()=>{
   const pending=p.stage.connector_retry;
@@ -580,28 +686,35 @@ export default function WorkflowStagePage(p:{
  const currentRetry=()=>{
   const shown=retryPrompt(),current=retryAcknowledgement();
   if(!shown||!current||!editable()||shown.ack.operation_id!==current.operation_id)return;
+  if(shown.assumption&&shown.assumption.basis_sha256!==clarification()?.basis_sha256)return;
   if(shown.ack.evidence_ids.length===current.evidence_ids.length&&
    shown.ack.evidence_ids.every((id,i)=>id===current.evidence_ids[i]))return shown;
  };
  createEffect(()=>{if(retryPrompt()&&!currentRetry())setRetryPrompt(undefined);});
- function submitExecution(ids?:string[],ack?:ConnectorAcknowledgement){
+ function submitExecution(ids?:string[],ack?:ConnectorAcknowledgement,assumption?:ClarificationAssumption){
   if(parseBusy()||inputScopeIssue()||ids?.length&&priorArtifactIssue())return;
+  if(assumption?assumption.basis_sha256!==clarification()?.basis_sha256:!clarificationReady())return;
   const input={...draft().input};
   if(p.stage.original_urs)delete input.ur;
+  const reportLocally=!!clarification()&&feedbackOpen()&&!ack;
+  setClarificationError('');
   return p.onAction('execute',{user_input:input,template:template()??null,...(ids?{annotation_ids:ids}:{}),
-   ...(ack?{connector_retry_ack:ack}:{})});
+   ...(ack?{connector_retry_ack:ack}:{}),...(assumption?{clarification_assumption:assumption}:{})},
+   assumption?()=>{
+    if(!disposed&&draft().clarificationAssumption===assumption)save({clarificationAssumption:undefined});
+   }:undefined,reportLocally?{revision:p.run.revision,onFailure:setClarificationError}:undefined);
  }
- function execute(ids?:string[]){
+ function execute(ids?:string[],assumption?:ClarificationAssumption){
   if(inputScopeIssue()||ids?.length&&priorArtifactIssue())return;
   const ack=retryAcknowledgement();
-  if(ack){setRetryPrompt({ack,annotationIds:ids});return;}
-  return submitExecution(ids);
+  if(ack){setRetryPrompt({ack,annotationIds:ids,assumption});return;}
+  return submitExecution(ids,undefined,assumption);
  }
  function confirmRetry(){
   const decision=currentRetry();
   if(!decision)return;
   setRetryPrompt(undefined);
-  void submitExecution(decision.annotationIds,decision.ack);
+  void submitExecution(decision.annotationIds,decision.ack,decision.assumption);
  }
  const retrySelection=createMemo(()=>{
   if(priorArtifactIssue())return undefined;
@@ -812,7 +925,9 @@ export default function WorkflowStagePage(p:{
    {revision:p.run.revision,draftEdit:followUp?draft().followUpReviewEdit:draft().sourceReviewEdit});
  }
  const approvalIssueTitle=()=>p.t('审核待办','Review tasks');
- const feedbackAvailable=()=>!!p.stage.artifact&&(workStatus()==='failed'||!!p.stage.error||p.stage.questions.length>0);
+ const clarificationPending=()=>!!clarification()&&['needs_input','failed'].includes(workStatus());
+ const feedbackAvailable=()=>clarificationPending()||
+  !!p.stage.artifact&&(workStatus()==='failed'||!!p.stage.error||p.stage.questions.length>0);
  const canOpenStageStatus=()=>!!reviewRecheck()||hasApprovalIssues()||feedbackAvailable();
  createEffect(()=>{if(!feedbackAvailable())setFeedbackOpen(false);});
  const stopping=()=>p.stage.status==='running'&&!!p.stage.stop_request&&!interrupted();
@@ -868,7 +983,7 @@ export default function WorkflowStagePage(p:{
     ?[[item.source_id,item.text] as const]:[]);
   return {...originals,...Object.fromEntries(registered)};
  };
- function StageInput(){
+ function StageInput(context:{withinDialog?:boolean}){
   return <div class="wf-input-panel">
    <Show when={p.node.kind==='init'}>
     <div class="wf-initial-inputs"><For each={topics.slice(0,4)}>{([key,zh,en])=><label>{p.t(zh,en)}<textarea rows={key==='background'?3:2} disabled={!editable()} value={draft().input[key]??''} onInput={e=>field(key,e.currentTarget.value)}/></label>}</For></div>
@@ -886,7 +1001,8 @@ export default function WorkflowStagePage(p:{
       }}/>
     }</Show>
    </Show>
- <Show when={acceptsTemplate()}><WorkflowTemplateInput template={template()} reader={templateRead()} editable={editable()} t={p.t}
+ <Show when={acceptsTemplate()}><WorkflowTemplateInput template={template()} reader={templateRead()} editable={editable()}
+  withinDialog={context.withinDialog} t={p.t}
   onChoose={file=>void parseFile(file)} onRemove={()=>{
    if(!editable()||parseBusy())return;
    batch(()=>{save({template:null});setTemplateRead(undefined);});
@@ -967,6 +1083,7 @@ export default function WorkflowStagePage(p:{
    <Show when={canInput()}><button type="button" data-stage-tool="settings" onClick={()=>openPanel('settings',choice.menu)}><WorkflowIcon name="sliders" size={16}/>{p.t(...panelLabels.settings)}</button>
     <Show when={(p.node.kind==='init'||acceptsTemplate())&&!inputIsPrimary()}><button type="button" data-stage-tool="input" onClick={()=>openPanel('input',choice.menu)}><WorkflowIcon name="pen" size={16}/>{p.t(...panelLabels.input)}</button></Show></Show>
    <Show when={hasBasis()}><button type="button" data-stage-tool="basis" aria-haspopup="dialog" onClick={()=>openPanel('basis',choice.menu)}><WorkflowIcon name="layers" size={16}/>{p.t('查看依据','View approved inputs')}</button></Show>
+   <Show when={p.node.kind==='testing'&&p.stage.stage_session_id}><button type="button" data-stage-tool="bench" aria-haspopup="dialog" onClick={()=>openPanel('bench',choice.menu)}><WorkflowIcon name="layers" size={16}/>{p.t(...panelLabels.bench)}</button></Show>
    <Show when={manualOptions().length}><button type="button" data-stage-tool="manual" aria-haspopup="dialog" onClick={()=>openPanel('manual',choice.menu)}><WorkflowIcon name="check" size={16}/>{p.t(...panelLabels.manual)}</button></Show>
    <Show when={p.stage.annotations.length||p.stage.artifact&&p.onAsk}><button type="button" data-stage-tool="comments" aria-haspopup="dialog" onClick={()=>openPanel('comments',choice.menu)}><WorkflowIcon name="message" size={16}/>{p.t(...panelLabels.comments)}</button></Show>
    <button type="button" data-stage-tool="activity" onClick={()=>openPanel('activity',choice.menu)}><WorkflowIcon name="activity" size={16}/>{p.t(...panelLabels.activity)}</button>
@@ -995,7 +1112,7 @@ export default function WorkflowStagePage(p:{
     <div class="wf-actions">
      <Show when={active()&&kernelIssue()&&p.onOpenKernelSettings}><button type="button" class="wf-primary" onClick={openSettings}><WorkflowIcon name="settings" size={16}/>{p.t('检查内核连接','Check engine connection')}</button></Show>
      <Show when={p.stage.operation_id}><button ref={stoppedRecord} type="button" onClick={()=>openAttempt(p.stage.operation_id)}><WorkflowIcon name="activity" size={16}/>{p.t('查看本次记录','View this execution')}</button></Show>
-     <Show when={active()}><button ref={retryControl} type="button" aria-haspopup={retryAcknowledgement()?'dialog':undefined} classList={{'wf-primary':!kernelIssue()||!p.onOpenKernelSettings}} disabled={!editable()||!!inputScopeIssue()||parseBusy()||openAnnotations().length>0&&!priorArtifactIssue()&&!retrySelection()} onClick={()=>void execute(retrySelection())}><WorkflowIcon name="play" size={16}/>{priorArtifactIssue()?regenerationLabel():retrySelection()?p.t('重试原批注','Retry selected comments'):p.t('重试本步','Retry stage')}</button></Show>
+     <Show when={active()&&!clarificationPending()}><button ref={retryControl} type="button" aria-haspopup={retryAcknowledgement()?'dialog':undefined} classList={{'wf-primary':!kernelIssue()||!p.onOpenKernelSettings}} disabled={!editable()||!!inputScopeIssue()||parseBusy()||openAnnotations().length>0&&!priorArtifactIssue()&&!retrySelection()} onClick={()=>void execute(retrySelection())}><WorkflowIcon name="play" size={16}/>{priorArtifactIssue()?regenerationLabel():retrySelection()?p.t('重试原批注','Retry selected comments'):p.t('重试本步','Retry stage')}</button></Show>
     </div></div></section></Show>
    <Show when={p.stage.questions.length}><section class="wf-questions"><strong>{p.t('请补充以下信息','Clarification needed')}</strong><ul><For each={p.stage.questions}>{q=><li>{q}</li>}</For></ul></section></Show>
    <Show when={p.stage.error&&workStatus()!=='failed'}><p class="wf-error" role="alert">{p.stage.error}</p></Show>
@@ -1081,7 +1198,7 @@ export default function WorkflowStagePage(p:{
      tabIndex={canOpenStageStatus()?0:-1} aria-disabled={!canOpenStageStatus()} aria-haspopup={canOpenStageStatus()?'dialog':undefined}
      title={headingStatus()} onClick={()=>{
       const items=reviewRecheck();
-      if(items)setRecheckBasis({items,revision:p.run.revision,sha256:p.run.approval_recheck_sha256});
+      if(items)setRecheckBasis(currentRecheck());
       else if(hasApprovalIssues()){
        setShowingInputScope(!!inputScopeIssue());setScopeCheck('idle');setApprovalIssuesOpen(true);
       }
@@ -1154,10 +1271,12 @@ export default function WorkflowStagePage(p:{
  </Show>
  </Show>
   </div>
- <WorkflowDialog open={!!recheckBasis()} title={p.t('复核审核版本','Recheck approvals')} size="compact"
-  locale={p.t('zh-CN','en')} onClose={()=>setRecheckBasis(undefined)}>
+ <WorkflowDialog open={!!recheckBasis()} title={p.t('复核审核版本','Recheck approvals')} size="compact" childScroll
+  locale={p.t('zh-CN','en')} onClose={closeRecheck}>
   <Show when={recheckBasis()}>{basis=><div class="wf-stage-panel wf-approval-recheck">
-   <p>{basis().items.some(item=>item.reason==='unavailable')
+   <div class="wf-recheck-scroll" ref={recheckScroll}>
+   <p>{!basis().items.length?p.t('当前审核依据已恢复。','The approval evidence is available again.'):
+    basis().items.some(item=>item.reason==='unavailable')
     ?p.t('将原审批会话移回此项目，再刷新工作流。','Move the original approval conversation back to this project, then refresh the workflow.')
     :p.t('以下阶段的审批依据需要复核。原阶段记录可在历史会话查看。',
       'Review the approval evidence for these stages. Previous stage records are available in conversation history.')}</p>
@@ -1176,12 +1295,20 @@ export default function WorkflowStagePage(p:{
      </div>}
     </Show>
    </li>}</For></ol>
-   <Show when={basis().submitted&&p.actionError}><p class="wf-error" role="alert">{p.actionError}</p></Show>
-   <div class="wf-actions"><button type="button" class="wf-primary" disabled={p.busy||workflowRunning()||basis().items.some(item=>item.reason==='unavailable')} onClick={()=>{
-    const current=basis(),{revision,sha256}=current;
-    setRecheckBasis({...current,submitted:true});
-    void p.onAction('revise',{recheck_stale:true,...(sha256?{recheck_sha256:sha256}:{})},undefined,{revision});
-   }}>{p.t('重新打开这些阶段','Reopen these stages')}</button></div>
+   </div>
+   <footer class="wf-recheck-footer">
+    <Show when={recheckRefresh()==='loading'} fallback={
+     <Show when={recheckRefresh()==='failed'||basis().error||recheckIsStale()}>
+      <p class="wf-error" role="alert">{recheckRefresh()==='failed'?p.t('暂时未能读取复核范围，可再次刷新。','The review scope could not be loaded. Try refreshing again.'):
+       basis().error??p.t('待复核范围已变化，请刷新后核对。','The review scope changed. Refresh to check it.')}</p>
+     </Show>
+    }><p role="status">{p.t('正在读取复核范围…','Reading the review scope…')}</p></Show>
+    <div class="wf-actions"><button type="button" class="wf-primary"
+     aria-disabled={recheckBusy()||recheckAction()==='refresh'&&!p.onRecheckInputs||undefined}
+     onKeyDown={event=>{if(event.repeat&&(event.key==='Enter'||event.key===' '))event.preventDefault();}}
+     onClick={event=>{if(event.detail<=1)actOnRecheck();}}>{recheckAction()==='refresh'?p.t('刷新复核范围','Refresh review scope'):
+      recheckAction()==='close'?p.t('返回本步','Return to stage'):p.t('重新打开这些阶段','Reopen these stages')}</button></div>
+   </footer>
   </div>}</Show>
  </WorkflowDialog>
  <WorkflowDialog open={approvalIssuesOpen()} title={showingInputScope()?inputScopeTitle():approvalIssueTitle()} size="compact"
@@ -1289,17 +1416,64 @@ export default function WorkflowStagePage(p:{
   </div></Show>
  </WorkflowDialog>
  <WorkflowDialog open={feedbackOpen()&&feedbackAvailable()} title={p.t('本步反馈','Stage feedback')}
+  size={active()&&workStatus()==='needs_input'&&acceptsTemplate()?'regular':undefined}
   locale={p.t('zh-CN','en')} draftNotice={draftError()} onClose={()=>setFeedbackOpen(false)}>
   <Show when={feedbackOpen()&&feedbackAvailable()}><div class="wf-stage-panel">
    <RunFeedback/>
-   <Show when={active()&&workStatus()==='needs_input'}>
-    <StageInput/>
+   <Show when={active()&&(clarificationPending()||workStatus()==='needs_input')}>
+    <StageInput withinDialog/>
+    <Show when={clarification()}>{current=><div class="wf-clarification-controls">
+     <p role="status">{clarificationReady()
+      ?p.t('已收到本轮补充，可继续执行。','Current clarification has input. You can continue.')
+      :p.t('先补充本轮问题，再继续执行。','Answer the current questions before continuing.')}</p>
+     <Show when={activeWait()}>{wait=><div class="wf-clarification-wait" ref={waitNotice} tabindex="-1">
+      <p><strong>{wait().proposing?p.t('正在拟定假设','Drafting an assumption'):p.t('等待答复','Waiting for an answer')}</strong> · <time dateTime={new Date(wait().due_at*1000).toISOString()}>{showDeadline(wait().due_at)}</time></p>
+      <p>{wait().mode==='model'?p.t('到期由模型拟定，依据不足时继续等待。','The model drafts at the deadline and keeps waiting if the evidence is insufficient.'):wait().assumption}</p>
+      <button type="button" disabled={!editable()} onClick={()=>void editWait('cancel')}>{p.t('取消等待计划','Cancel waiting plan')}</button>
+     </div>}</Show>
+     <Show when={waitPlan()?.state==='blocked'}><p role="status">{p.t('原等待计划已停止，请重新核对当前问题与配置。','The previous timer stopped. Check the current questions and settings.')}</p></Show>
+     <details><summary ref={waitDisclosure}>{p.t('按假设继续','Continue with an assumption')}</summary>
+      <Show when={!activeWait()&&workStatus()==='needs_input'}>
+       <fieldset class="wf-clarification-mode"><legend>{p.t('到期继续方式','At the deadline')}</legend>
+        <label><input type="radio" name={waitModeName} checked={waitMode()==='declared'}
+         onChange={()=>setWaitMode('declared')}/>{p.t('使用我填写的假设','Use my assumption')}</label>
+        <label><input type="radio" name={waitModeName} checked={waitMode()==='model'}
+         onChange={()=>setWaitMode('model')}/>{p.t('到期由模型拟定','Let the model draft at the deadline')}</label>
+       </fieldset>
+      </Show>
+      <Show when={waitMode()==='declared'}>
+      <label>{p.t('采用的假设','Assumption to use')}
+       <textarea rows="2" maxLength={1000} disabled={!editable()}
+        value={clarificationDraft()?.text??''}
+        onInput={e=>save({clarificationAssumption:{basis_sha256:current().basis_sha256,text:e.currentTarget.value}})}/>
+      </label>
+      <p>{p.t('假设会随原问题保存，审批时需要核对。','The assumption is saved with the questions for approval.')}</p>
+      <button type="button" disabled={!editable()||!!inputScopeIssue()||!!p.sending||parseBusy()||
+       !clarificationDraft()?.text.trim()||openAnnotations().length>0&&!priorArtifactIssue()}
+       onClick={()=>{const choice=clarificationDraft();if(choice?.text.trim())void execute(undefined,choice);}}>
+       {p.t('确认按此假设执行','Run with this assumption')}</button>
+      </Show>
+      <Show when={!activeWait()&&workStatus()==='needs_input'}>
+       <Show when={waitMode()==='model'}><p>{p.t('模型只读拟定。通过依据核对后继续，审批时仍需确认。','The model drafts without tools. The stage resumes after checking the evidence, and approval still requires review.')}</p></Show>
+       <div class="wf-clarification-delay">
+        <label>{p.t('等待分钟数','Minutes to wait')}
+         <input type="number" min={1} max={10080} step={1} value={waitMinutes()} onInput={e=>setWaitMinutes(e.currentTarget.value)}/>
+        </label>
+        <button type="button" disabled={!editable()||clarificationReady()||!!inputScopeIssue()||!!p.sending||
+         !waitingDuration()||waitMode()==='declared'&&!clarificationDraft()?.text.trim()} onClick={()=>void editWait('schedule')}>
+         {waitMode()==='model'?p.t('到期由模型拟定并执行','Draft and continue at the deadline'):
+          p.t('到期按此假设执行','Run with this assumption at the deadline')}</button>
+       </div>
+      </Show>
+     </details>
+    </div>}</Show>
+    <Show when={clarificationError()}><p role="alert">{clarificationError()}</p></Show>
     <div class="wf-actions">
      <Show when={canSupplement()}><button type="button" onClick={()=>{
       setFeedbackOpen(false);queueMicrotask(()=>{if(!disposed)openConversation('follow-up');});
      }}>{p.t('在悬浮对话中补充','Reply in stage conversation')}</button></Show>
      <button type="button" class="wf-primary" aria-haspopup={retryAcknowledgement()?'dialog':undefined}
-      disabled={!editable()||!!inputScopeIssue()||!!p.sending||parseBusy()||openAnnotations().length>0&&!priorArtifactIssue()}
+      disabled={!editable()||!clarificationReady()||!!inputScopeIssue()||!!p.sending||parseBusy()||openAnnotations().length>0&&!priorArtifactIssue()}
       onClick={()=>void execute()}>{p.t('提交补充并执行','Submit answers and run')}</button>
     </div>
    </Show>
@@ -1315,38 +1489,32 @@ export default function WorkflowStagePage(p:{
    </div>
   </div>
  </WorkflowDialog>
- <WorkflowDialog open={!!currentRetry()} size="compact" title={p.t('重试前核对工具结果','Check tool outcomes before retrying')}
+ <WorkflowDialog open={!!currentRetry()} size="compact" childScroll title={p.t('重试前核对工具结果','Check tool outcomes before retrying')}
    locale={p.t('zh-CN','en')} onClose={()=>setRetryPrompt(undefined)}>
-  <div class="wf-connector-retry">
-   <p>{p.t('以下调用可能已在设备或服务上执行。请先核对实际状态，再决定是否开始新一轮。','These calls may already have run on the device or service. Check its state before starting another attempt.')}</p>
-   <ul class="wf-connector-retry-list" aria-label={p.t('结果未确认的调用','Calls with unconfirmed outcomes')}>
-    <For each={pendingConnectors()}>{item=><li><strong>{item.tool?item.server+' · '+item.tool:item.server}</strong>
-     <Show when={item.previous}><span>{item.tool?p.t('历史阶段会话','Previous stage session')
-      :p.t('原阶段会话不可查看','Original stage session unavailable')}</span></Show>
-     <Show when={item.case_id}><span>{item.case_id}</span></Show>
-     <Show when={item.recorded_at}>{at=><time dateTime={at()}>{new Date(at()).toLocaleString()}</time>}</Show>
-    </li>}</For>
-   </ul>
-   <div class="wf-actions">
-    <button autofocus type="button" onClick={()=>setRetryPrompt(undefined)}>{p.t('先去核对','Check first')}</button>
-    <button type="button" class="wf-primary" onClick={confirmRetry}>{p.t('已核对，继续执行','Checked, start execution')}</button>
-   </div>
-  </div>
+  <Show when={currentRetry()}>
+   <WorkflowConnectorRetry evidence={pendingConnectors()} t={p.t} cancel={()=>setRetryPrompt(undefined)} confirm={confirmRetry}
+    read={(id,signal)=>stageApi.connectorRetryRecord(p.run,p.stage,id,signal)}/>
+  </Show>
  </WorkflowDialog>
  <WorkflowDialog open={!!comparison()} size="regular" childScroll title={p.t('修订对比','Revision comparison')}
    locale={p.t('zh-CN','en')} onClose={()=>setComparison(undefined)}>
    <Show when={comparison()} keyed>{basis=><WorkflowRevisionDiff basis={basis} t={p.t}/>}</Show>
   </WorkflowDialog>
   <WorkflowDialog open={!!panel()} size={p.stage.original_urs&&(panelFromTools()||panel()==='input')?'originals':
-   panelFromTools()?'tools':['basis','comments'].includes(panel()??'')?'compact':'regular'}
+   panelFromTools()||panel()==='input'&&p.node.kind!=='init'&&p.node.kind!=='requirements'?'tools':
+    ['basis','comments'].includes(panel()??'')?'compact':'regular'}
    side={!panelFromTools()&&(panel()==='activity'||panel()==='execution'&&!!recordReturn)} childScroll={panel()==='manual'}
    title={panel()?p.t(...panelLabels[panel()!]):''} locale={p.t('zh-CN','en')} draftNotice={draftError()} onClose={closePanel}>
-   <Show when={panelFromTools()&&panel()!=='tools'&&(panel()!=='execution'||!recordReturn)}>
+   <Show when={panelFromTools()&&panel()!=='tools'&&panel()!=='bench'&&(panel()!=='execution'||!recordReturn)}>
     <button type="button" class="wf-link wf-tools-back" onClick={returnToTools}><WorkflowIcon name="back" size={15}/>{p.t('返回本步工具','Back to stage tools')}</button>
    </Show>
    <Show when={p.actionError&&(panel()==='settings'||panel()==='rework'||panel()==='activity'||panel()==='comments'&&(commentResolution()||reviewComment()))}><p class="wf-error wf-dialog-error" role="alert">{p.actionError}</p></Show>
    <Show when={panel()==='tools'}><div class="wf-stage-tool-menu"><ToolChoices menu={true}/></div></Show>
    <Show when={panel()==='basis'}><div class="wf-stage-basis"><BasisEntries/></div></Show>
+   <Show when={panel()==='bench'&&p.stage.stage_session_id} keyed>{sessionId=><WorkflowBench
+    keyScope={sessionId} run={p.run} stage={p.stage} onTools={panelFromTools()?returnToTools:undefined}
+    cases={upstreamCases().map(row=>({id:row.id,title:typeof row.title==='string'?row.title:undefined}))}
+    editable={canInput()&&!p.observeHistoricalDialogue&&['ready','review','needs_input'].includes(workStatus())} t={p.t}/>}</Show>
    <Show when={panel()==='manual'}><WorkflowManualChecks actions={manualOptions()} records={manualRecords()} drafts={draft().manual??{}}
     loadBench={(action,signal)=>stageApi.benchFirmware(p.run,p.stage,action,signal)} fileHref={recoveryHref}
     draftScope={storageKey} attachmentHref={(receipt,id)=>stageApi.manualFileHref(p.run,p.stage,receipt,id)}
@@ -1437,7 +1605,7 @@ export default function WorkflowStagePage(p:{
     <div class="wf-actions"><button type="button" onClick={()=>{setPanel(null);p.onManageCapabilities();}}>{p.t('管理已注册的插件','Manage registered plugins')}</button>
      <button disabled={!canSavePolicy()} class="wf-primary" type="button" onClick={async()=>{if(canSavePolicy()&&await p.onAction('configure',activePolicy())&&!disposed){setPolicy(null);setPanel(null);}}}>{p.t('保存节点权限','Save stage permissions')}</button></div></div>
    </Show>
-   <Show when={panel()==='input'}><StageInput/><button type="button" classList={{'wf-primary':!p.stage.original_urs}} onClick={closePanel}>{p.t('返回本步','Return to stage')}</button></Show>
+   <Show when={panel()==='input'}><StageInput withinDialog/><button type="button" classList={{'wf-primary':!p.stage.original_urs}} onClick={closePanel}>{p.t('返回本步','Return to stage')}</button></Show>
    <Show when={panel()==='activity'}><div class="wf-log wf-stage-panel">
  <Show when={notesById().size}><ul><For each={[...notesById().keys()]}>{id=>
   <Show when={notesById().get(id)}>{note=><li><time dateTime={note().at}>{new Date(note().at).toLocaleString()}</time> {note().text}</li>}</Show>
@@ -1492,6 +1660,13 @@ export default function WorkflowStagePage(p:{
      record().status==='stopping'?p.t('正在停止','Stopping'):stageEventText(record().status,p.t)}</strong>
      <span>{engineName(record().kernel)}</span><time dateTime={record().at}>{new Date(record().at).toLocaleString()}</time></div>
     <Show when={record().annotation_count}><p>{p.t('当时选中的批注','Selected comments')} · {record().annotation_count}</p></Show>
+    <Show when={record().clarification}>{entry=><details class="wf-execution-basis">
+     <summary>{p.t('本次澄清依据','Clarification for this execution')}</summary>
+     <Show when={entry().timeout}>{timer=><p>{p.t('等待期到期','Wait reached its deadline')} · {showDeadline(timer().due_at)}</p>}</Show>
+     <Show when={entry().timeout?.proposal}>{proposal=><p><strong>{p.t('模型拟定依据','Model rationale')}</strong> {proposal().rationale}</p>}</Show>
+     <ol><For each={entry().questions}>{question=><li>{question}</li>}</For></ol>
+     <For each={entry().assumptions}>{text=><p><strong>{p.t('采用的假设','Assumption used')}</strong> {text}</p>}</For>
+    </details>}</Show>
     <Show when={record().inputs?.length}><details class="wf-execution-basis">
      <summary>{p.t('本次采用的已审输入','Approved inputs used')} · {record().inputs!.length}</summary>
      <ul><For each={record().inputs}>{input=><li><span>{p.run.definition.nodes.find(node=>node.id===input.node_id)?.name??input.node_id}</span>
@@ -1505,12 +1680,18 @@ export default function WorkflowStagePage(p:{
       <Show when={item().output_matches===false||item().control&&item().status==='failed'}>
        · {p.t('输出待核对','Output needs review')}
       </Show></small>
-      <strong>{item().server&&item().tool?[item().case_id,item().server,item().tool].filter(Boolean).join(' · '):
+      <strong>{item().simulator_observation||item().simulator_reference_frames?
+       [item().case_id,item().action_id].filter(Boolean).join(' · '):
+       item().server&&item().tool?[item().case_id,item().server,item().tool].filter(Boolean).join(' · '):
        item().path??item().case_id??item().design_id??evidenceLabel(item())}</strong>
       <Show when={item().recorded_at}>{at=><time dateTime={at()}>{new Date(at()).toLocaleTimeString()}</time>}</Show>
+      <WorkflowSimulatorEvidence evidence={item()} t={p.t}/>
       <Show when={item().sha256||item().exit_code!==undefined||item().source_manifest_sha256||item().hardware_readback||item().transition_evidence}>
        <details class="wf-execution-facts"><summary>{p.t('核对输入输出','Inspect inputs and outputs')}</summary>
         <dl>
+         <Show when={(item().simulator_observation||item().simulator_reference_frames)&&item().server&&item().tool}>
+          <dt>{p.t('连接器','Connector')}</dt><dd>{item().server} · {item().tool}</dd>
+         </Show>
          <Show when={item().transition_evidence}>{value=><>
           <dt>{p.t('设备状态转换','Device transition')}</dt>
           <dd><WorkflowDeviceTransition value={value()} issue={item().transition_issue} status={item().status} t={p.t}/></dd>
@@ -1713,7 +1894,7 @@ export default function WorkflowStagePage(p:{
     event.currentTarget.focus({preventScroll:true});setStopTarget(p.stage.operation_id);
    }}>{p.t('停止本次执行','Stop this execution')}</button></Show>
  <Show when={interrupted()}><button type="button" disabled={p.busy} onClick={()=>void recoverAttempt()}>{p.t('核查执行状态','Check interrupted execution')}</button></Show></Show>
- <Show when={p.stage.artifact&&(workStatus()==='failed'||workStatus()==='needs_input')}
+ <Show when={clarificationPending()||p.stage.artifact&&(workStatus()==='failed'||workStatus()==='needs_input')}
   fallback={<Show when={p.stage.status!=='running'&&(!manualOnly()||pendingFollowUps().length||p.stage.status==='needs_input')}><button class={reviewing()&&!pendingFollowUps().length?'':'wf-primary'} type="button" aria-haspopup={retryAcknowledgement()?'dialog':undefined} disabled={!editable()||!!inputScopeIssue()||!!p.sending||parseBusy()||openAnnotations().length>0&&!priorArtifactIssue()} onClick={()=>void execute()}>{priorArtifactIssue()?regenerationLabel():pendingFollowUps().length?p.t('按补充要求执行','Run with requests'):reviewing()?p.t('重新生成','Regenerate'):p.stage.status==='needs_input'?p.t('提交补充并执行','Submit answers and run'):p.t('执行此步','Run this stage')}</button></Show>}>
   <button type="button" class="wf-primary" aria-haspopup="dialog" onClick={()=>setFeedbackOpen(true)}>
    {workStatus()==='failed'?p.t('查看执行故障','View execution issue'):p.t('查看澄清问题','View clarification')}

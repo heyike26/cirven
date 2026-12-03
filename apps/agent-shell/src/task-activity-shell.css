@@ -12,6 +12,8 @@
 .as-supervised-detail{padding:16px;color:var(--as-ink);font-size:13px;line-height:1.75;overflow-wrap:anywhere}
 .as-supervised-detail h3{margin:12px 24px 4px 0;font-size:15px;font-weight:600}
 .as-supervised-detail small{color:var(--as-muted);font-size:11px}
+.as-supervised-detail .as-supervised-status[data-needs-check=true]{display:block;color:var(--as-ink);font-size:inherit;font-weight:600}
+.as-supervised-detail .as-supervised-previous{display:block;font-size:13px;margin-top:4px}
 .as-supervised-detail button{border:1px solid var(--as-stroke);border-radius:8px;padding:8px 12px;font-size:12px;transition:background-color 160ms var(--as-ease)}
 .as-supervised-detail button:hover{background:var(--as-overlay)}
 .as-supervised-input{white-space:pre-wrap;padding:12px 12px;border-radius:8px;background:var(--as-overlay);font-size:12px}

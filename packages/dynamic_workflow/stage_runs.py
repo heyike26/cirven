@@ -4,9 +4,11 @@ from copy import deepcopy
 from functools import cache
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
+import time
 import uuid
 
 import psutil
@@ -255,6 +257,9 @@ def _show_failure_origin(stage):
 
 
 def _receipt_observation(item):
+    if item.get('simulator_observation') or item.get('simulator_reference_frames'):
+        return {key:item[key] for key in ('simulator_observation','simulator_reference_frames',
+                                         'simulator_frame_differences') if key in item}
     if item.get('method')=='mcp_transition':
         return {key:item[key] for key in ('transition_evidence','transition_issue',
                 'reconciles_dispatch_id','reconciles_operation_id') if key in item}
@@ -318,6 +323,8 @@ class StageRuns:
         self.store, self.data_dir = store, data_dir
         self.create_child, self.executor = create_child, executor
         self.dialogue_executor = None
+        self.clarification_proposer = None
+        self.clarification_clock = time.time
 
     def _scope(self, db, pid, conversation, *, write=False):
         row = ConversationThreads._entity(db, conversation)
@@ -415,7 +422,54 @@ class StageRuns:
                     'live':row is None,'started_at':start.get('at'),'inputs':inputs,
                     'kernel':kernel if kernel in KERNELS else None,
                     'annotation_count':len(start.get('annotation_ids',[])), 'evidence':evidence,
+                    **({'clarification':start['clarification']} if 'clarification' in start else {}),
                     **{key:record[key] for key in ('result_received_at','recovered_result') if key in record}}
+
+    def connector_retry_record(self, pid, conversation, ident, node_id, evidence_id):
+        """Read only the originally dispatched receipt for a current retry decision."""
+        from packages.dynamic_workflow.stage_workspace import receipt_origin, stage_scope
+
+        unavailable = '找不到可核对的原调用记录'
+        with self.store.connect() as db:
+            db.execute('BEGIN')
+            owner, child = self._scope(db,pid,conversation)
+            if child != ident:
+                raise NotFound(unavailable)
+            run = self._run(db,pid,owner,ident)
+            stage = next((item for item in run['stages'] if item['node_id']==node_id
+                          and item['stage_session_id']==conversation),None)
+            if (run['status']!='active' or run['active_node_id']!=node_id or stage is None
+                    or stage['status'] not in ('ready','needs_input','review','failed')):
+                raise NotFound(unavailable)
+            pending = next((item for item in self._pending_connector_retry(db,run,stage)
+                            if item['id']==evidence_id and item.get('tool')),None)
+            if pending is None:
+                raise NotFound(unavailable)
+            try:
+                origin = receipt_origin(self.data_dir,evidence_id)
+            except (OSError,ValueError,sqlite3.Error):
+                raise NotFound(unavailable) from None
+            if not origin:
+                raise NotFound(unavailable)
+            record, scope, operation = origin
+            attempt = _checked(db.execute(
+                'SELECT body,sha256 FROM stage_workflow_attempts WHERE run_id=? AND node_id=? AND operation_id=?',
+                (ident,node_id,operation)).fetchone())
+            session = attempt.get('stage_session_id')
+            if (not session or scope!=stage_scope(pid,ident,session)
+                    or not self._trace_visibility(db,run)(session)):
+                raise NotFound(unavailable)
+            source, historical = self._trace_stage(db,run,session,node_id)
+            matches = lambda rows: any(canonical(item)==canonical(record) for item in rows)
+            if (historical!=pending['previous'] or record.get('status')!='unconfirmed'
+                    or any(record.get(key)!=pending.get(key) for key in ('server','tool','recorded_at','case_id'))
+                    or not matches(attempt.get('verified_evidence',[])) or not matches(source['verified_evidence'])):
+                raise NotFound(unavailable)
+            kernel = attempt.get('kernel') or _execution_kernel(source,_execution_start(source,operation))
+            fields = ('id','server','tool','case_id','recorded_at','status')
+            return {'operation_id':operation,'execution_status':attempt['status'],'at':attempt['at'],
+                    'kernel':kernel if kernel in KERNELS else None,'previous':historical,
+                    'evidence':{key:record[key] for key in fields if key in record}}
 
     def file_record(self, pid, conversation, ident, evidence_id):
         from packages.dynamic_workflow.stage_workspace import file_receipt_origin, stage_scope
@@ -1934,6 +1988,253 @@ class StageRuns:
             user_input['stage_urs'] = requirements
         return user_input
 
+    @staticmethod
+    def _clarification_form(kind, source):
+        fields = ['answer']
+        if kind == 'init':
+            fields.extend(('background','development_constraints','build_environment','runtime_environment',
+                           'code_map','other_constraints'))
+        if kind == 'requirements':
+            fields.append('ur')
+        return {key:' '.join(source[key].split()) for key in fields if isinstance(source.get(key),str)
+                and source[key].strip()}
+
+    def _clarification(self, stage, kind):
+        questions = stage.get('questions')
+        if not questions:
+            return None
+        log = stage['log']
+        origin = next((i for i in range(len(log)-1,-1,-1) if log[i]['event']=='finished'
+                       and log[i].get('questions')==questions),-1)
+        operation = log[origin].get('operation_id') if origin >= 0 else None
+        basis = digest([stage['stage_session_id'],operation,questions])
+        recent = {event['operation_id'] for event in log[origin+1:] if origin >= 0 and event['event']=='supplement'}
+        ready = [item['id'] for item in stage.get('follow_ups',[]) if not (
+            item.get('processed_by') or item.get('withdrawn_at') or item.get('source_id')) and
+            (item.get('clarification_basis_sha256')==basis or item['id'] in recent)]
+        form_hash = digest(self._clarification_form(kind,stage['user_input']))
+        retained = next((event['clarification']['input_fields'] for event in reversed(log[origin+1:])
+                         if event['event']=='started' and event.get('clarification',{}).get('basis_sha256')==basis and
+                         event['clarification'].get('input_sha256')==form_hash),[])
+        return {'basis_sha256':basis,'question_operation_id':operation,
+                'questions':questions,'follow_up_ids':ready,'recorded_input_fields':retained}
+
+    def _resolve_clarification(self, stage, node, payload, op, clarification, before, annotation_ids):
+        if not clarification:
+            if 'clarification_assumption' in payload:
+                raise Conflict('本次澄清已变更，请核对当前问题')
+            return None
+        after = self._clarification_form(node['kind'],stage['user_input'])
+        changed = [key for key, value in after.items() if before.get(key)!=value]
+        fields = sorted(changed or (clarification['recorded_input_fields'] if before==after else []))
+        answer_ids = [] if annotation_ids else list(clarification['follow_up_ids'])
+        selected = set(answer_ids)
+        assumptions = [item['assumption'] for item in stage.get('follow_ups',[]) if item['id'] in selected
+                       and item.get('assumption')]
+        if 'clarification_assumption' in payload:
+            assumption = payload['clarification_assumption']
+            _fields(assumption,('basis_sha256','text'))
+            if annotation_ids or assumption.get('basis_sha256')!=clarification['basis_sha256']:
+                raise Conflict('本次澄清已变更，请核对当前问题')
+            text = _text(assumption.get('text'),'采用的假设',1000)
+            timeout = payload.get('_clarification_timeout',{})
+            proposal = timeout.get('proposal')
+            if proposal:
+                summary = '到期采用模型假设：'+text+'\n拟定依据：'+proposal['rationale']
+            else:
+                summary = ('到期按假设继续：' if timeout else '按假设继续：')+text
+            entry = self._follow_up_entry(stage,node,op,{'text':summary})
+            entry.update(assumption=text,clarification_basis_sha256=clarification['basis_sha256'])
+            stage.setdefault('follow_ups',[]).append(entry)
+            answer_ids.append(entry['id'])
+            assumptions.append(text)
+        if not fields and not answer_ids:
+            raise Conflict('请先补充本轮澄清问题，或明确记录采用的假设')
+        return {'basis_sha256':clarification['basis_sha256'],'question_operation_id':clarification['question_operation_id'],
+                'questions':clarification['questions'],'follow_up_ids':answer_ids,'input_fields':fields,
+                'input_sha256':digest(after),'assumptions':assumptions}
+
+    @staticmethod
+    def _clarification_configuration(stage):
+        return digest([stage['config'],stage.get('policy_pin'),stage['user_input'],stage.get('template')])
+
+    def _schedule_clarification(self, db, run, index, op, payload):
+        _fields(payload,('basis_sha256','wait_seconds','assumption','mode'))
+        stage, node = run['stages'][index],run['definition']['nodes'][index]
+        seconds = payload.get('wait_seconds')
+        if type(seconds) is not int or not 60 <= seconds <= 7*24*3600:
+            raise InvalidInput('等待时长须在 1 分钟至 7 天之间')
+        mode = payload.get('mode','declared')
+        if mode not in ('declared','model') or mode=='model' and 'assumption' in payload:
+            raise InvalidInput('请选择一种到期继续方式')
+        assumption = _text(payload.get('assumption'),'采用的假设',1000) if mode=='declared' else ''
+        basis = self._clarification(stage,node['kind'])
+        if (stage['status']!='needs_input' or not basis or
+                payload.get('basis_sha256')!=basis['basis_sha256']):
+            raise Conflict('请重新核对本轮澄清')
+        if basis['follow_up_ids'] or basis['recorded_input_fields']:
+            raise Conflict('本轮澄清已经收到补充，请先核对答复')
+        if db.execute("SELECT 1 FROM stage_workflow_clarification_waits WHERE stage_session_id=? AND state='waiting'",
+                      (stage['stage_session_id'],)).fetchone():
+            raise Conflict('本轮已有等待计划，请先取消原计划')
+        if self._pin(stage['config']) != stage.get('policy_pin'):
+            raise Conflict('本步固定的内核或插件配置已变更。请先重新保存本步配置，再设置等待计划。')
+        db.execute("INSERT INTO stage_workflow_clarification_waits "
+                   "(id,run_id,node_id,stage_session_id,basis_sha256,configuration_sha256,due_at,assumption,state,mode) "
+                   "VALUES (?,?,?,?,?,?,?,?,'waiting',?)",
+                   (op,run['id'],node['id'],stage['stage_session_id'],basis['basis_sha256'],
+                    self._clarification_configuration(stage),math.ceil(self.clarification_clock())+seconds,assumption,mode))
+
+    @staticmethod
+    def _finish_clarification_wait(db, stage, state, identifier=None):
+        return db.execute("UPDATE stage_workflow_clarification_waits SET state=? WHERE stage_session_id=? "
+                          "AND state='waiting' AND (? IS NULL OR id=?)",
+                          (state,stage['stage_session_id'],identifier,identifier)).rowcount
+
+    def next_clarification_due(self):
+        with self.store.connect() as db:
+            row = db.execute("SELECT due_at FROM stage_workflow_clarification_waits WHERE state='waiting' "
+                             "ORDER BY due_at,id LIMIT 1").fetchone()
+            return row['due_at'] if row else None
+
+    def dispatch_due_clarification(self, stopped):
+        if stopped():
+            return False
+        with self.store.connect() as db:
+            row = db.execute("SELECT * FROM stage_workflow_clarification_waits "
+                             "WHERE state='waiting' AND due_at<=? ORDER BY due_at,id LIMIT 1",
+                             (int(self.clarification_clock()),)).fetchone()
+            if row is None:
+                return False
+            run = _checked(db.execute("SELECT * FROM stage_workflow_runs WHERE id=?",(row['run_id'],)).fetchone())
+        identifier = row['id']
+        try:
+            if row['mode']=='model':
+                revision = self._propose_at_deadline(run,row,stopped)
+                if revision is None:
+                    return False
+            else:
+                revision = run['revision']
+            self.action(run['project_id'],row['stage_session_id'],row['run_id'],
+                        'clarification-timeout-'+digest(identifier)[:48],
+                        revision,row['node_id'],'execute',{},_timed_wait=identifier,_stopped=stopped)
+        except (Conflict,NotFound,InvalidInput):
+            if not stopped():
+                with self.store.connect() as db:
+                    db.execute("UPDATE stage_workflow_clarification_waits SET state='blocked' "
+                               "WHERE id=? AND state='waiting'",(identifier,))
+        return True
+
+    def _current_clarification_wait(self, db, run, index, identifier, stopped):
+        stage, node = run['stages'][index],run['definition']['nodes'][index]
+        row = db.execute("SELECT * FROM stage_workflow_clarification_waits WHERE id=? AND state='waiting'",
+                         (identifier,)).fetchone()
+        basis = self._clarification(stage,node['kind'])
+        if (stopped() or row is None or row['run_id']!=run['id'] or row['stage_session_id']!=stage['stage_session_id']
+                or row['node_id']!=node['id'] or row['due_at']>self.clarification_clock()
+                or run['status']!='active' or run['active_node_id']!=node['id']
+                or stage['status']!='needs_input' or not basis or row['basis_sha256']!=basis['basis_sha256']
+                or basis['follow_up_ids'] or basis['recorded_input_fields']
+                or row['configuration_sha256']!=self._clarification_configuration(stage)
+                or any(item['status'] in ('open','proposed','carried') for item in stage['annotations'])):
+            raise Conflict('自动继续前的澄清依据已变更')
+        return row
+
+    def _clarification_proposal_inputs(self, db, run, index, wait):
+        stage, node = run['stages'][index],run['definition']['nodes'][index]
+        self._require_current_input_scope(db,run,stage,node)
+        self._require_prior_stage_artifact(db,run,stage)
+        if self._pending_connector_retry(db,run,stage):
+            raise Conflict('原工具调用仍需人工核对')
+        approved, _, _ = self._approved(db,run,node)
+        data = {'basis_sha256':wait['basis_sha256'],'stage_title':node['name'],'questions':stage['questions'],
+                'stage_input':stage['user_input'],'prior_artifact':stage['artifact'],'approved_inputs':approved,
+                'approved_versions':self._input_versions(run,approved)}
+        if len(canonical(data).encode('utf-8'))>128000:
+            raise Conflict('澄清依据超出自动拟定的读取范围')
+        return data
+
+    @staticmethod
+    def _validate_clarification_proposal(result, count):
+        _fields(result,('assumption','rationale','question_numbers'))
+        covered = result.get('question_numbers')
+        if (not isinstance(covered,list) or any(type(number) is not int for number in covered)
+                or sorted(covered)!=list(range(1,count+1))):
+            raise InvalidInput('模型未覆盖全部澄清问题')
+        return {'assumption':_text(result.get('assumption'),'模型假设',1000),
+                'rationale':_text(result.get('rationale'),'拟定依据',1200),'question_numbers':sorted(covered)}
+
+    def _propose_at_deadline(self, snapshot, wait, stopped):
+        identifier = wait['id']
+        pid, session = snapshot['project_id'],wait['stage_session_id']
+
+        def load(db):
+            parent, child = self._scope(db,pid,session,write=True)
+            if child!=wait['run_id']:
+                raise Conflict('原阶段会话已改变')
+            run = self._run(db,pid,parent,child)
+            index = next((i for i,item in enumerate(run['stages']) if item['node_id']==wait['node_id']),None)
+            if index is None:
+                raise Conflict('原澄清节点已改变')
+            current = self._current_clarification_wait(db,run,index,identifier,stopped)
+            return run,index,self._clarification_proposal_inputs(db,run,index,current)
+
+        with self.store.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            run,index,data = load(db)
+            proposal = db.execute("SELECT * FROM stage_workflow_clarification_proposals WHERE wait_id=?",
+                                  (identifier,)).fetchone()
+            input_hash = digest(data)
+            if proposal is not None:
+                if proposal['input_sha256']!=input_hash:
+                    raise Conflict('原模型拟定依据已改变')
+                if proposal['body'] is not None:
+                    return run['revision']
+                if _alive(json.loads(proposal['worker'])):
+                    return None
+                raise Conflict('模型拟定中断，当前澄清仍待处理')
+            db.execute("INSERT INTO stage_workflow_clarification_proposals VALUES (?,?,?,NULL,NULL)",
+                       (identifier,canonical(_runtime_owner()),input_hash))
+            stage = run['stages'][index]
+            context = {**stage['config'],'policy_pin':stage.get('policy_pin'),'_data_dir':self.data_dir,
+                       '_stop_requested':stopped,'clarification_inputs':data}
+        try:
+            if stopped() or self.clarification_proposer is None:
+                raise Conflict('未启动模型拟定')
+            reply = self._validate_clarification_proposal(self.clarification_proposer(context),len(data['questions']))
+            with self.store.connect() as db:
+                db.execute('BEGIN IMMEDIATE')
+                run,_,current = load(db)
+                if digest(current)!=input_hash:
+                    raise Conflict('模型拟定期间澄清依据已改变')
+                db.execute("UPDATE stage_workflow_clarification_proposals SET body=?,sha256=? WHERE wait_id=?",
+                           (canonical(reply),digest(reply),identifier))
+                return run['revision']
+        except Exception:
+            # A started provider call with an unknown outcome is never replayed.
+            with self.store.connect() as db:
+                db.execute("UPDATE stage_workflow_clarification_waits SET state='blocked' "
+                           "WHERE id=? AND state='waiting'",(identifier,))
+            return None
+
+    def _claim_clarification_wait(self, db, run, index, identifier, stopped):
+        stage = run['stages'][index]
+        row = self._current_clarification_wait(db,run,index,identifier,stopped)
+        timeout = {'id':identifier,'due_at':row['due_at']}
+        assumption = row['assumption']
+        if row['mode']=='model':
+            stored = db.execute("SELECT * FROM stage_workflow_clarification_proposals WHERE wait_id=? AND body IS NOT NULL",
+                                (identifier,)).fetchone()
+            data = self._clarification_proposal_inputs(db,run,index,row)
+            if stored is None or stored['input_sha256']!=digest(data):
+                raise Conflict('模型拟定结果无法与当前澄清对应')
+            proposal = _checked(stored)
+            assumption = proposal['assumption']
+            timeout['proposal'] = {**proposal,'input_sha256':stored['input_sha256'],'sha256':stored['sha256']}
+        self._finish_clarification_wait(db,stage,'launched',identifier)
+        return {'clarification_assumption':{'basis_sha256':row['basis_sha256'],'text':assumption},
+                '_clarification_timeout':timeout}
+
     def _pending_connector_retry(self, db, run, stage):
         selected = set(stage['config']['capabilities']['mcp'])
         if not selected:
@@ -2138,8 +2439,24 @@ class StageRuns:
 
         # Response-only projection. Old evidence stays with the original attempt.
         self._refresh_active_test_inputs(db,run)
+        waits = {}
+        for wait in db.execute("SELECT w.id,w.stage_session_id,w.basis_sha256,w.due_at,w.assumption,w.state,w.mode,"
+                               "p.wait_id IS NOT NULL AND p.body IS NULL AS proposing "
+                               "FROM stage_workflow_clarification_waits w "
+                               "LEFT JOIN stage_workflow_clarification_proposals p ON p.wait_id=w.id "
+                               "WHERE w.rowid IN (SELECT MAX(rowid) FROM stage_workflow_clarification_waits "
+                               "WHERE run_id=? GROUP BY stage_session_id)",(run['id'],)):
+            waits[wait['stage_session_id']] = dict(wait)
         for index,(item,node) in enumerate(zip(run['stages'],run['definition']['nodes'])):
             _show_failure_origin(item)
+            if clarification := self._clarification(item,node['kind']):
+                item['clarification'] = clarification
+                wait = waits.get(item['stage_session_id'])
+                if wait and wait['basis_sha256']==clarification['basis_sha256']:
+                    item['clarification_wait'] = {k:wait[k] for k in ('id','due_at','assumption','state')}
+                    if wait['mode']=='model':
+                        item['clarification_wait']['mode'] = 'model'
+                        item['clarification_wait']['proposing'] = bool(wait['proposing'] and wait['state']=='waiting')
             self._project_dialogue_versions(item)
             if item['status']=='review':
                 self._refresh_annotation_reviews(db,run['id'],item)
@@ -2263,8 +2580,11 @@ class StageRuns:
         return run
 
     def _prepare(self, db, run, index, payload, op):
-        _fields(payload, ('user_input','template','annotation_ids','connector_retry_ack'))
+        _fields(payload, ('user_input','template','annotation_ids','connector_retry_ack','clarification_assumption',
+                          '_clarification_timeout'))
         stage, node = run['stages'][index],run['definition']['nodes'][index]
+        clarification = self._clarification(stage,node['kind'])
+        preceding_form = self._clarification_form(node['kind'],stage['user_input']) if clarification else {}
         self._retain_approved_requirements(db,run,stage)
         if node['kind']=='requirements':
             self._pin_original_urs(db,run,stage)
@@ -2309,6 +2629,7 @@ class StageRuns:
                     'AND conversation_id=? AND id=?',(run['project_id'],run['conversation_id'],template['id'])).fetchone())
             stage['template'] = template
         ids = _strings(payload.get('annotation_ids',[]))
+        answer = self._resolve_clarification(stage,node,payload,op,clarification,preceding_form,ids)
         annotations = [a for a in stage['annotations'] if a['id'] in ids and a['status'] in ('open','proposed')]
         if len(annotations) != len(ids):
             raise Conflict('选中的批注已变化')
@@ -2429,6 +2750,10 @@ class StageRuns:
                    'follow_up_ids':sorted(context['_follow_up_ids']),
                    'inputs':{k:digest(v) for k,v in inputs.items()},'input_versions':input_versions,
                    'config_sha256':digest(stage['config'])}
+        if answer:
+            if '_clarification_timeout' in payload:
+                answer['timeout'] = payload['_clarification_timeout']
+            context['clarification'] = started['clarification'] = answer
         if handoff := context.get('approved_case_handoff'):
             started['approved_case_handoff'] = {
                 'sha256':digest(handoff),'input_versions':handoff['input_versions'],'actions':len(handoff['actions'])}
@@ -2442,7 +2767,7 @@ class StageRuns:
         # Freeze only the data used to publish a response. The approval
         # snapshots themselves are reopened and checked at publication.
         terminal = {field:context[field] for field in ('kind','kernel','contract_version','policy_pin','user_input',
-                    'replace_unverified_plan','connector_retry_ack') if field in context}
+                    'replace_unverified_plan','connector_retry_ack','clarification') if field in context}
         if 'approved_case_handoff' in started:
             terminal['approved_case_handoff_sha256'] = started['approved_case_handoff']['sha256']
         if context['prior_artifact'] is not None:
@@ -2454,7 +2779,8 @@ class StageRuns:
         terminal.update(annotations=[{'id':a['id'],'target':a['target']} for a in annotations],
                         _follow_up_ids=started['follow_up_ids'],
                         input_sha256=digest({field:context[field] for field in (
-                            'instructions','inputs','user_input','template','annotations','prior_artifact')}))
+                            'instructions','inputs','user_input','template','annotations','prior_artifact',
+                            'clarification') if field in context}))
         context['_terminal'] = json.loads(canonical(terminal))
         started['result_context_sha256'] = digest(context['_terminal'])
         stage['log'].append(started)
@@ -4044,8 +4370,19 @@ class StageRuns:
             return None
         if action == 'change_original_requirement':
             self._change_original_requirement(db,run,index,op,payload)
+            self._finish_clarification_wait(db,stage,'superseded')
+        elif action == 'schedule_clarification':
+            self._schedule_clarification(db,run,index,op,payload)
+        elif action == 'cancel_clarification':
+            _fields(payload,('id',))
+            if not self._finish_clarification_wait(db,stage,'cancelled',_id(payload.get('id'))):
+                raise Conflict('等待计划已结束，请查看当前状态')
         elif action == 'supplement':
             follow_up = self._follow_up_entry(stage,run['definition']['nodes'][index],op,payload)
+            if clarification := self._clarification(stage,run['definition']['nodes'][index]['kind']):
+                follow_up['clarification_basis_sha256'] = clarification['basis_sha256']
+                if not follow_up.get('source_id'):
+                    self._finish_clarification_wait(db,stage,'answered')
             stage.setdefault('follow_ups', []).append(follow_up)
         elif action == 'withdraw_supplement':
             _fields(payload, ('id',))
@@ -4132,7 +4469,7 @@ class StageRuns:
                                                 clarified=stage.get('source_scope_clarified',False))
             requires_review = node['kind']=='requirements' and version in SOURCE_REVIEW_CONTRACT_VERSIONS
             _fields(payload, ('source_review','follow_up_review') if requires_review else ('follow_up_review',))
-            if stage['status'] != 'review' or not stage['artifact'] or stage.get('error'):
+            if stage['status'] != 'review' or not stage['artifact'] or stage.get('error') or stage.get('questions'):
                 raise Conflict('本阶段成果尚未就绪')
             self._require_artifact_publication(db,run['id'],stage)
             if node['kind']!='delivery':
@@ -4343,6 +4680,44 @@ class StageRuns:
             self._review_snapshots(db,run,stage,approval,execution_start=turn['input_basis'],
                                    historical_inputs=historical)
 
+    def _dialogue_stage(self, run, node_id, conversation):
+        node = next((n for n in run['definition']['nodes'] if n['id']==node_id),None)
+        stage = next((s for s in run['stages'] if s['node_id']==node_id and s['stage_session_id']==conversation),None)
+        if not node or not stage:
+            raise Conflict('当前阶段版本已变更')
+        return node, stage
+
+    def _check_dialogue_stage(self, db, run, node, stage):
+        if stage['status']=='approved':
+            try:
+                approval = self._approval_snapshot(db,run['id'],stage)
+                self._review_snapshots(db,run,stage,approval,historical_inputs=False)
+            except NotFound as exc:
+                raise Conflict(str(exc)) from None
+        else:
+            self._require_current_input_scope(db,run,stage,node,
+                recorded=stage['status']=='review' and not stage.get('error'))
+            self._require_prior_stage_artifact(db,run,stage)
+
+    def _dialogue_runtime_context(self, pid, ident, stage):
+        return {**stage['config'],'policy_pin':stage['policy_pin'],'_data_dir':self.data_dir,
+                '_dialogue_scope':(pid,ident,stage['node_id'],stage['stage_session_id'])}
+
+    def prepare_dialogue(self, pid, conversation, ident, node_id):
+        with self.store.connect() as db:
+            db.execute('BEGIN')
+            owner, child = self._scope(db,pid,conversation,write=True)
+            if child!=ident:
+                raise NotFound('请在此流程的阶段会话中提问')
+            run = self._run(db,pid,owner,ident)
+            node, stage = self._dialogue_stage(run,node_id,conversation)
+            feedback = stage['status']=='needs_input' and not any(stage['config']['capabilities'].values())
+            if ((stage['status'] not in ('review','approved') and not feedback) or not stage['artifact']
+                    or stage['config']['kernel']!='opencode'):
+                return None
+            self._check_dialogue_stage(db,run,node,stage)
+            return self._dialogue_runtime_context(pid,ident,stage)
+
     def ask(self, pid, conversation, ident, node_id, op, question, annotation_id=None, follow_up_id=None):
         question = _text(question,'阶段问题',4000)
         if annotation_id and follow_up_id:
@@ -4360,20 +4735,8 @@ class StageRuns:
             old = self._operation(db,op,checksum)
             if old:
                 return self._run_view(db,run)
-            node = next((n for n in run['definition']['nodes'] if n['id']==node_id),None)
-            stage = next((s for s in run['stages'] if s['node_id']==node_id and s['stage_session_id']==conversation),None)
-            if not node or not stage:
-                raise Conflict('当前阶段版本已变更')
-            if stage['status']=='approved':
-                try:
-                    approval = self._approval_snapshot(db,run['id'],stage)
-                    self._review_snapshots(db,run,stage,approval,historical_inputs=False)
-                except NotFound as exc:
-                    raise Conflict(str(exc)) from None
-            else:
-                self._require_current_input_scope(db,run,stage,node,
-                    recorded=stage['status']=='review' and not stage.get('error'))
-                self._require_prior_stage_artifact(db,run,stage)
+            node, stage = self._dialogue_stage(run,node_id,conversation)
+            self._check_dialogue_stage(db,run,node,stage)
             if follow_up_id:
                 self._retain_approved_requirements(db,run,stage)
             annotation,follow_up = self._dialogue_references(stage,annotation_id,follow_up_id)
@@ -4404,7 +4767,7 @@ class StageRuns:
             dialogue.append(current)
             self._save(db,run)
             db.execute('INSERT INTO stage_workflow_operations VALUES (?,?,?,NULL,0)',(op,checksum,ident))
-            context = {**stage['config'],'policy_pin':stage['policy_pin'],'_data_dir':self.data_dir,
+            context = {**self._dialogue_runtime_context(pid,ident,stage),
                        'stage_title':node['name'],'artifact':stage['artifact'],'approved_inputs':approved,
                        'history':history,'question':question,'annotation':annotation,'follow_up':follow_up}
         try:
@@ -4441,7 +4804,10 @@ class StageRuns:
             db.commit()
             return self._run_view(db,run)
 
-    def action(self, pid, conversation, ident, op, expected, node_id, action, payload):
+    def action(self, pid, conversation, ident, op, expected, node_id, action, payload, *, _timed_wait=None,
+               _stopped=None):
+        if '_clarification_timeout' in payload:
+            raise InvalidInput('到期执行由本机调度记录')
         append = action == 'supplement'
         amend = action == 'revise'
         stop = action == 'stop'
@@ -4470,7 +4836,8 @@ class StageRuns:
             if stage_owner != owner or child_run != ident:
                 raise Conflict('节点会话身份已变化')
             if (child or append or amend or stop or action in ('record_manual_check','change_original_requirement',
-                    'reanchor_annotation','withdraw_carried_annotation','confirm_annotation')) and conversation != stage['stage_session_id']:
+                    'reanchor_annotation','withdraw_carried_annotation','confirm_annotation',
+                    'schedule_clarification','cancel_clarification')) and conversation != stage['stage_session_id']:
                 raise Conflict('此子会话属于其他阶段')
             source_session = stage['stage_session_id']
             if stage['status']=='review':
@@ -4490,6 +4857,8 @@ class StageRuns:
                 node = run['definition']['nodes'][index]
                 if action in ('execute','record_manual_check'):
                     self._require_current_input_scope(db,run,stage,node)
+                if _timed_wait:
+                    payload = self._claim_clarification_wait(db,run,index,_timed_wait,_stopped)
                 if action=='record_manual_check':
                     # The record and its operation share this transaction, including approval checks.
                     db.execute('INSERT INTO stage_workflow_operations VALUES (?,?,?,NULL,1)',(op,checksum,ident))
@@ -4498,6 +4867,8 @@ class StageRuns:
                     context = None
                 else:
                     context = self._action(db,run,index,op,action,payload)
+                    if action=='execute' and not _timed_wait:
+                        self._finish_clarification_wait(db,stage,'superseded')
             self._save(db,run)
             if action!='record_manual_check':
                 db.execute('INSERT INTO stage_workflow_operations VALUES (?,?,?,NULL,?)',(op,checksum,ident,int(context is None)))
@@ -4518,7 +4889,7 @@ class StageRuns:
                 db.commit()
                 return self._run_view(db,run)
         context['_progress'] = lambda completed,total,message: self._progress(ident,op,node_id,completed,total,message)
-        context['_stop_requested'] = lambda: self._stop_requested(ident,op)
+        context['_stop_requested'] = lambda: bool(_stopped and _stopped()) or self._stop_requested(ident,op)
         key = None
         prompt_sha = None
         origin = None
@@ -4533,6 +4904,8 @@ class StageRuns:
             if output is not None:
                 origin = output['reused_from']
             if output is None:
+                if _stopped and _stopped():
+                    raise RuntimeError('应用已关闭自动执行，原澄清和调度记录已保留')
                 output = self.executor(context)
                 if key and (planning_key(context) != basis or output.get('prompt_sha256',prompt_sha)!=prompt_sha):
                     key = None
@@ -4692,6 +5065,8 @@ class StageRuns:
                            status='interrupted_unknown' if termination_unconfirmed else 'stopped')
         if 'connector_retry_ack' in context:
             attempt['connector_retry_ack'] = context['connector_retry_ack']
+        if 'clarification' in context:
+            attempt['clarification'] = context['clarification']
         db.execute('INSERT INTO stage_workflow_attempts VALUES (?,?,?,?,?)',
                    (run['id'],stage['node_id'],op,canonical(attempt),digest(attempt)))
         event.update(status=attempt['status'],error=stage['error'],attempt_sha256=digest(attempt),

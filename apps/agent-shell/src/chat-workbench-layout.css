@@ -56,6 +56,10 @@
   .as-agent-header .as-supervisor-command-trigger>.as-supervisor-command-icon {display:block;width:20px;height:20px}
   .as-agent-header .as-supervisor-command-dot {position:absolute;top:5px;right:5px}
   .as-agent-header .as-supervisor-command-center[data-tone=quiet] .as-supervisor-command-dot {display:none}
+  .as-agent-header .as-supervisor-command-center[data-mixed=true] .as-supervisor-command-trigger {padding:4px}
+  .as-agent-header .as-supervisor-command-center[data-mixed=true] .as-supervisor-command-icon {display:none}
+  .as-agent-header .as-supervisor-command-totals {display:grid;justify-content:center;gap:2px;line-height:14px}
+  .as-agent-header .as-supervisor-command-totals>[data-total] {justify-content:center;gap:2px;padding:0 1px}
 }
 .as-agent-content>.as-operation-dock{flex:none;min-width:0;width:calc(100% - var(--as-composer-inset,28px));max-width:var(--as-reading-width,760px);align-self:center;max-height:34dvh;overflow:auto;margin:0 16px 4px}
 .as-operation-dock:empty{display:none}

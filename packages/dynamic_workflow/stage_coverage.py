@@ -153,6 +153,7 @@ class StageTrace:
         self.reference_cache = {}
         self.row_counts = {}
         self.case_results = {}
+        self.case_receipts = {}
         self.test_evidence = {}
         self.read_test_evidence = read_test_evidence
         self.read_development_evidence = read_development_evidence
@@ -552,6 +553,10 @@ def requirement_coverage(run, source, selector, ident, *, historical, digest, ev
     elif source_changed and not withdrawn:
         response["source_changed"] = True
     _requirement_rows(trace, source, rows, historical, evidence_issues, response, include_criteria=True)
+    if (not (historical or retired or withdrawn or source_changed or response["ambiguous"] or trace.uncertain)
+            and trace.approval_flags(source)["approved"]
+            and _criterion_recovery(trace, source, response["requirements"])):
+        response["revision"] = run["revision"]
     return {**response, "version_uncertain": trace.uncertain}
 
 
@@ -627,9 +632,10 @@ def _requirement_rows(trace, source, rows, historical, evidence_issues, response
                     }
                     case_info["results"].append(result_info)
                     if include_criteria:
-                        receipts = action_receipts(case, trace.test_records(result_stage, result),
-                                                   require_streams=trace.require_streams)
-                        criterion_results.append((result_stage, result, result_info, receipts))
+                        if result_key not in trace.case_receipts:
+                            trace.case_receipts[result_key] = action_receipts(
+                                case, trace.test_records(result_stage, result), require_streams=trace.require_streams)
+                        criterion_results.append((result_stage, result, result_info, trace.case_receipts[result_key]))
                 if include_criteria:
                     criterion_cases.append((stage, case, case_target, criterion_results))
         if include_criteria:
@@ -693,6 +699,76 @@ def _phase_statuses(trace, requirement, configured):
     return {kind: min(slots[kind], key=_STATES.index) for kind in _PHASES if configured[kind]}
 
 
+def _criterion_test_state(trace, node_id, proof):
+    if proof in ("failed", "blocked"):
+        return _slot(trace, node_id, ["reported_failed" if proof == "failed" else proof])
+    if proof == "unconfirmed":
+        return _slot(trace, node_id, ["unverified"])
+    state = _slot(trace, node_id, ["linked"] if proof == "verified" else [])
+    return "stale" if proof == "stale" and _STATES.index(state) > _STATES.index("stale") else state
+
+
+def _criterion_test_slots(trace, action, configured, test_nodes):
+    case_id = action["case"]["node_id"]
+    if case_id not in test_nodes:
+        test_nodes[case_id] = trace.consuming_nodes({case_id}, "testing") & configured
+    proofs = {result["node_id"]: result["proof"] for result in action["results"]}
+    return ((node_id, _criterion_test_state(trace, node_id, proofs.get(node_id, "missing")))
+            for node_id in test_nodes[case_id])
+
+
+def _criterion_recovery(trace, source, requirements):
+    configured = _coverage_nodes(trace, source)
+    if not configured["cases"]:
+        return False
+    destinations = {}
+    for node_id, node in trace.nodes.items():
+        if node_id not in configured["cases"] and node_id not in configured["testing"]:
+            continue
+        stage = trace.live[node_id]
+        session = stage.get("stage_session_id")
+        if not session or stage["status"] == "pending" or not trace.visible(session):
+            continue
+        destinations[node_id] = {"node_id": node_id, "stage_name": node["name"], "stage_session_id": session,
+                                 "operation_id": stage.get("operation_id"),
+                                 "approval_sha256": stage.get("approval_sha256"),
+                                 "status": stage["status"], "phase": node["kind"]}
+    added = False
+    test_nodes = {}
+    for requirement in requirements:
+        for criterion in requirement["criteria"]:
+            actions = criterion["actions"]
+            needed = ({target for action in actions if action["case"]["approved"]
+                       for target, state in _criterion_test_slots(trace, action, configured["testing"], test_nodes)
+                       if state not in ("covered", "unavailable")} if actions else configured["cases"])
+            stages = [item for node_id, item in destinations.items() if node_id in needed]
+            if stages:
+                criterion["recovery_stages"] = stages
+                added = True
+    return added
+
+
+def _criterion_gaps(trace, criteria, configured, states):
+    gaps = []
+    test_nodes = {}
+    for criterion in criteria:
+        actions = criterion["actions"]
+        gap = {"index": criterion["index"]}
+        cases = [_slot(trace, action["case"]["node_id"], ["linked"]) for action in actions]
+        projections = {"cases": min(cases, key=_STATES.index, default="missing")}
+        if configured["testing"]:
+            tests = (state for action in actions
+                     for _, state in _criterion_test_slots(trace, action, configured["testing"], test_nodes))
+            projections["testing"] = min(tests, key=_STATES.index, default="missing")
+        for phase, state in projections.items():
+            if state != "covered":
+                gap[phase] = state
+                states[phase] = min(state, states[phase], key=_STATES.index)
+        if len(gap) > 1:
+            gaps.append(gap)
+    return gaps
+
+
 def _overview_row(trace, source, ident, title, selector, states):
     return {"node_id": source["node_id"], "stage_session_id": source["stage_session_id"],
             "stage_name": trace.nodes[source["node_id"]]["name"], "selector": selector,
@@ -735,15 +811,22 @@ def coverage_overview(run, *, archives, digest, evidence_issues, visible, read_t
             seen.add(ident)
             trace.uncertain = False
             response = {"requirements": [], "ambiguous": False}
-            _requirement_rows(trace, source, (row,), False, evidence_issues, response, groups)
+            _requirement_rows(trace, source, (row,), False, evidence_issues, response, groups,
+                              include_criteria=bool(nodes["cases"]))
             states = {"requirements": _slot(trace, source["node_id"], ["linked"])}
+            gaps = []
             if response["ambiguous"] and not response["requirements"]:
                 states["requirements"] = "unverified"
             if response["requirements"]:
-                states.update(_phase_statuses(trace, response["requirements"][0], nodes))
+                requirement = response["requirements"][0]
+                states.update(_phase_statuses(trace, requirement, nodes))
+                gaps = _criterion_gaps(trace, requirement.get("criteria", []), nodes, states)
             if response["ambiguous"] or trace.uncertain:
                 states["trace"] = "unverified"
-            rows.append(_overview_row(trace, source, ident, row["title"], "or", states))
+            projected = _overview_row(trace, source, ident, row["title"], "or", states)
+            if gaps:
+                projected["criterion_gaps"] = gaps
+            rows.append(projected)
     return {"revision": run["revision"], "phases": [kind for kind in _PHASES if kind in configured],
             "pending_sources": source_counts["pending"], "unavailable_sources": source_counts["unavailable"],
             "rows": rows}

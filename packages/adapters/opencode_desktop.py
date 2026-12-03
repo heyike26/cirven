@@ -40,9 +40,29 @@ from packages.domain.tasks import canonical, digest, now
 AGENT = "eeas-desktop-task"
 MCP_NAME = "eeas_desktop"
 MCP_TOOLS = {"eeas_desktop_methods", "eeas_desktop_invoke"}
+HEALTH_PROBE_SECONDS = 0.75
+CONFIG_READ_SECONDS = 15.0
 REF_KEYS = {"id", "revision", "sha256"}
 SCOPE_KEYS = {"surface_ref", "input_epoch", "task_ref", "target_ref", "context_ref",
               "frame_ref", "authorization_ref", "user_message_ref"}
+
+
+async def _wait_for_desktop_listener(process, stdout, port):
+    prefix = b"opencode server listening on "
+    expected = prefix + f"http://127.0.0.1:{port}".encode("ascii")
+    with stdout.open("rb") as output:
+        while process.returncode is None:
+            output.seek(0)
+            sample = output.read(8193)
+            for line in sample.splitlines(keepends=True):
+                if line.startswith(prefix) and line.endswith(b"\n"):
+                    if line.rstrip(b"\r\n") != expected:
+                        raise Conflict("Original desktop listener address differs")
+                    return
+            if len(sample) > 8192:
+                raise ConnectionError("Original desktop listener announcement missing")
+            await asyncio.sleep(.1)
+    raise ConnectionError("Original process exited before announcing its listener")
 
 
 def reference(value):
@@ -182,6 +202,7 @@ class _ExecutionBroker(PrivateToolBridge):
 class OpenCodeDesktopTransport(OpenCodePlanningTransport):
     """Prepare → bind authority → start, all around the original native loop."""
     runtime = "opencode-desktop-http"
+    _use_loopback_mcp = sys.platform == "win32"
 
     def __init__(self, service, data_dir, *, provider_registry, message_reader,
                  context_reader=None, context_checker=None, authorization_reader=None,
@@ -317,10 +338,15 @@ class OpenCodeDesktopTransport(OpenCodePlanningTransport):
         return message
 
     def _scope(self, project_id, request, *, verify_executable=True):
+        scope, _ = self._scope_profile(project_id, request, verify_executable=verify_executable)
+        return scope
+
+    def _scope_profile(self, project_id, request, *, verify_executable=True):
         self._validate(request); self.service.project(project_id); self._source(request)
-        resolver=self.provider_registry.resolve if verify_executable else getattr(self.provider_registry,"resolve_metadata",self.provider_registry.resolve)
+        resolver = self.provider_registry.resolve if verify_executable else getattr(
+            self.provider_registry, "resolve_metadata", self.provider_registry.resolve)
         profile = resolver(request["provider_profile_ref"])
-        return {"runtime": self.runtime, "cli_version": VERSION, "upstream_commit": COMMIT,
+        scope = {"runtime": self.runtime, "cli_version": VERSION, "upstream_commit": COMMIT,
             "profile_fingerprint": profile.fingerprint, "message_ref": request["desktop_intent"]["user_message_ref"],
             **({'authorization_epoch':profile.authorization_epoch} if is_subscription(profile) else {}),
             "context_ref": request["desktop_intent"]["context_ref"], "mode": request["mode"],
@@ -329,6 +355,7 @@ class OpenCodeDesktopTransport(OpenCodePlanningTransport):
             "transport_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             "mcp_bridge_sha256": hashlib.sha256(self.mcp_script.read_bytes()).hexdigest(),
             "mcp_sdk_version": importlib.metadata.version("mcp")}
+        return scope, profile
 
     def _frozen_scope(self, row):
         with self.service.connect() as connection:
@@ -468,7 +495,15 @@ class OpenCodeDesktopTransport(OpenCodePlanningTransport):
             "tool_calls": 0, "tool_attempts": 0, "grant_ref": grant_ref, "scope": scope}
         self.active[row["id"]] = context
         try:
-            await asyncio.wait_for(self._drive(project_id, row, request, scope, context), request["budget"]["timeout_seconds"])
+            timed_out = False
+            try:
+                await asyncio.wait_for(self._drive(project_id, row, request, scope, context), request["budget"]["timeout_seconds"])
+            except asyncio.TimeoutError:
+                timed_out = True
+                context["closing"] = True
+            await self._flush_events(context)
+            if not self._record_desktop_result(project_id, row, request, scope, context, timed_out=timed_out):
+                raise asyncio.TimeoutError()
         except asyncio.CancelledError:
             await self._flush_events(context); OpenCodeBridge._terminal(self, row["id"], "UNKNOWN_OUTCOME")
             raise
@@ -491,6 +526,8 @@ class OpenCodeDesktopTransport(OpenCodePlanningTransport):
             return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
                 self._dispose_context(project_id,row,context),loop))
         context['closing']=True;errors=[]
+        mcp_endpoint=context.get('mcp_endpoint')
+        if mcp_endpoint is not None:mcp_endpoint.seal()
         try:await self._flush_events(context)
         except Exception as error:errors.append(error)
         tasks=[context[name] for name in ('listener','writer') if context.get(name)]
@@ -518,6 +555,11 @@ class OpenCodeDesktopTransport(OpenCodePlanningTransport):
                     except ProcessLookupError:pass
                     await asyncio.wait_for(process.wait(),3)
             except Exception as error:errors.append(error)
+        # The original MCP client may hold a tool-event stream until its own
+        # process exits. Admission is already sealed while we wait for it.
+        if mcp_endpoint is not None:
+            try:await asyncio.to_thread(mcp_endpoint.close)
+            except Exception as error:errors.append(error)
         for output in context.get('logs',[]):
             try:output.close()
             except Exception as error:errors.append(error)
@@ -529,6 +571,8 @@ class OpenCodeDesktopTransport(OpenCodePlanningTransport):
             errors.append(Conflict('Original received event recovery metadata remains unconfirmed'))
         if broker is not None and not broker.close_confirmed:
             errors.append(Conflict('Desktop tool bridge resources remain unconfirmed'))
+        if mcp_endpoint is not None and not mcp_endpoint.close_confirmed:
+            errors.append(Conflict('Desktop MCP listener remains unconfirmed'))
         if meter is not None and not meter.close_confirmed:
             errors.append(Conflict('Desktop subscription meter resources remain unconfirmed'))
         relay=context.get('relay')
@@ -545,6 +589,7 @@ class OpenCodeDesktopTransport(OpenCodePlanningTransport):
         self._event(row['id'],{'type':'desktop_owned_process_stopped',
             'returncode':process.returncode if process else None,'external_actions_rolled_back':False,
             'bridge_close_confirmed':broker.close_confirmed if broker else None,
+            **({'mcp_listener_close_confirmed':mcp_endpoint.close_confirmed} if mcp_endpoint else {}),
             'subscription_meter_close_confirmed':meter.close_confirmed if meter else None,
             'subscription_meter_cleanup_error':context.get('subscription_meter_cleanup_error')})
         if self.active.get(row['id']) is context:self.active.pop(row['id'])
@@ -572,8 +617,8 @@ class OpenCodeDesktopTransport(OpenCodePlanningTransport):
     from packages.adapters.task_resources import execution_scope as _execution_resource_scope
     @_execution_resource_scope
     async def _drive(self, project_id, row, request, scope, context):
-        profile = self.provider_registry.resolve(request["provider_profile_ref"])
-        if self._scope(project_id, request) != scope or self._frozen_scope(row) != scope:
+        current_scope, profile = self._scope_profile(project_id, request)
+        if current_scope != scope or self._frozen_scope(row) != scope:
             raise Conflict("Desktop source/profile changed")
         workspace = context["workspace"]; home = workspace / "home"; home.mkdir(); (home / "tmp").mkdir()
         cwd = workspace / "cwd"; cwd.mkdir()
@@ -586,6 +631,12 @@ class OpenCodeDesktopTransport(OpenCodePlanningTransport):
         config = home / "config" / "opencode" / "opencode.json"; config.parent.mkdir(parents=True)
         password = secrets.token_hex(24)
         context["secrets"] = [*private_model_redactions(profile), *([relay.key] if relay else []), broker.key, password]
+        if self._use_loopback_mcp and request["method_ids"] and not native_subscription:
+            from packages.desktop.mcp_loopback import DesktopMcpLoopback
+            endpoint = DesktopMcpLoopback(broker)
+            context["mcp_endpoint"] = endpoint
+            context["secrets"].append(endpoint.token)
+            config_value["mcp"][MCP_NAME] = await endpoint.start()
         if native_subscription:
             from packages.adapters.subscription_execution_meter import SubscriptionExecutionMeter
             meter=SubscriptionExecutionMeter(self,row,request,scope,context,profile,cwd)
@@ -596,7 +647,8 @@ class OpenCodeDesktopTransport(OpenCodePlanningTransport):
             environment = subscription_environment(environment, profile)
             environment = context["subscription_meter"].environment(environment)
         with socket.socket() as probe: probe.bind(("127.0.0.1", 0)); port = probe.getsockname()[1]
-        context["logs"] = [open(workspace / name, "wb") for name in ("server-stdout.bin", "server-stderr.bin")]
+        stdout = workspace / "server-stdout.bin"
+        context["logs"] = [stdout.open("wb"), (workspace / "server-stderr.bin").open("wb")]
         with self.service.connect() as connection:
             connection.execute("UPDATE agent_executions SET execution_status='RUNNING' WHERE id=?", (row["id"],))
         from packages.adapters.opencode_startup_guard import reject_unreviewed_project_origins
@@ -606,14 +658,23 @@ class OpenCodeDesktopTransport(OpenCodePlanningTransport):
             env=environment, stdout=context["logs"][0], stderr=context["logs"][1]))
         try: context["process"] = await asyncio.shield(spawn)
         except asyncio.CancelledError: context["process"] = await asyncio.shield(spawn); raise
+        await _wait_for_desktop_listener(context["process"], stdout, port)
         context["client"] = httpx.AsyncClient(base_url="http://127.0.0.1:" + str(port),
             auth=("eeas", password), params={"directory": str(cwd)}, trust_env=False, follow_redirects=False, timeout=5)
         while True:
             if context["process"].returncode is not None: raise ConnectionError("Original process exited")
-            try: health = await self._http(context, "GET", "/global/health"); break
-            except httpx.TransportError: await asyncio.sleep(.05)
+            try:
+                # The newly opened socket can stall during boot. Probe again
+                # without consuming the default timeout for a business request.
+                health = await asyncio.wait_for(
+                    self._http(context, "GET", "/global/health"), HEALTH_PROBE_SECONDS)
+                break
+            except (asyncio.TimeoutError, httpx.TransportError):
+                await asyncio.sleep(.05)
         if health != {"healthy": True, "version": VERSION}: raise Conflict("Original version changed")
-        effective = await self._http(context, "GET", "/config")
+        # A cold local process can report healthy before its scoped config is
+        # ready. The operation deadline in _run still bounds this read.
+        effective = await self._http(context, "GET", "/config", timeout=httpx.Timeout(5.0, read=CONFIG_READ_SECONDS))
         for key in ["permission", "plugin", "lsp", "autoupdate", "enabled_providers", "mcp"]:
             if key=="plugin" and context.get("subscription_meter"):
                 if not context["subscription_meter"].plugins_match(effective.get(key)):raise Conflict("Original desktop metered plugin differs")
@@ -646,37 +707,77 @@ class OpenCodeDesktopTransport(OpenCodePlanningTransport):
             "model": {"providerID": profile.provider_id, "modelID": profile.model_id},
             "format": {"type": "json_schema", "schema": request["output_schema"], "retryCount": 0},
             "parts": [{"type": "text", "text": prompt}]}, expected=204)
+        context["accepted_desktop_prompt"] = (profile, prompt)
         await context["done"].wait(); await context["event_queue"].join()
+
+    def _record_desktop_result(self, project_id, row, request, scope, context, *, timed_out):
+        if timed_out:
+            received = context.get("received_writer")
+            if ("accepted_desktop_prompt" not in context or not context["idle_observed"]
+                    or context.get("protocol_error") or context.get("abort_acknowledged")
+                    or context.get("event_recovery_unowned") or context.get("event_recovery_metadata_unconfirmed")
+                    or (received is not None and (received.archives or received.has_pending_data))):
+                return False
+            current = self.inspect(project_id, row["id"])
+            if (current["cancel_requested"] or current["execution_status"] != "RUNNING"
+                    or current["request_hash"] != row["request_hash"]
+                    or current["session_id"] != context["session_id"]):
+                return False
         if context.get("protocol_error"): raise ConnectionError("Original SSE continuity lost")
+        profile, prompt = context["accepted_desktop_prompt"]
+        session_id = context["session_id"]
+        relay = context["relay"]
         infos, parts = {}, {}
+        busy_committed = idle_sequence = None
         for item in self.stream_events(project_id, row["id"]):
             payload = item["payload"].get("native_payload", {}); properties = payload.get("properties", {})
             info, part = properties.get("info", {}), properties.get("part", {})
             if payload.get("type") == "message.updated" and info.get("sessionID") == session_id: infos[info["id"]] = info
             if payload.get("type") == "message.part.updated" and part.get("sessionID") == session_id: parts[part["id"]] = part
+            if timed_out and payload.get("type") == "session.status" and properties.get("sessionID") == session_id:
+                native_status = properties.get("status", {}).get("type")
+                if native_status == "busy":
+                    busy_committed = item["event_seq"]
+                elif native_status == "idle" and busy_committed is not None:
+                    idle_sequence = item["event_seq"]
+                    break
         messages = [{"info": info, "parts": [part for part in parts.values() if part.get("messageID") == info["id"]]} for info in infos.values()]
         assistants = [m for m in messages if m["info"].get("role") == "assistant"]
-        candidates = [m["info"]["structured"] for m in assistants if "structured" in m["info"]]
+        structured = [message["info"] for message in assistants if "structured" in message["info"]]
+        candidates = [info["structured"] for info in structured]
         errors = list(Draft202012Validator(request["output_schema"]).iter_errors(candidates[0]))[:20] if len(candidates) == 1 else []
         status = ("FAILED" if context.get("native_error") or any(m["info"].get("error") for m in assistants) or errors
             else "RETURNED" if context["idle_observed"] and len(candidates) == 1 else "UNKNOWN_OUTCOME")
+        if timed_out:
+            original_users = [message["info"]["id"] for message in messages if message["info"].get("role") == "user"]
+            if (status != "RETURNED" or idle_sequence is None or len(original_users) != 1
+                    or structured[0].get("parentID") != original_users[0]
+                    or not structured[0].get("time", {}).get("completed")):
+                return False
         result = {"runtime": self.runtime, "session_id": session_id, "candidate_json": candidates[0] if status == "RETURNED" else None,
             "native_messages": messages, "message_source": "ORIGINAL_COMMITTED_SSE_UPDATES",
             "usage": (subscription_budget_summary({**request["budget"],
-                "native_steps": request["budget"]["max_calls"]},meter=context.get("subscription_meter")) if native_subscription else {
+                "native_steps": request["budget"]["max_calls"]},meter=context.get("subscription_meter")) if is_subscription(profile) else {
                 "rpc_attempts": relay.calls, "rpc_max_calls": request["budget"]["max_calls"],
                 "provider_receipts": relay.records, "commercial_cost": "UNKNOWN"}),
             "tool_calls": context["tool_calls"], "tool_attempts": context["tool_attempts"],
             "verification_status": "NOT_RUN", "task_completed": False,
             "native_input_qualification": "NOT_PROMOTED_BY_TRANSPORT"}
+        if timed_out:
+            result["transport_timeout_receipt"] = {"deadline_seconds": request["budget"]["timeout_seconds"],
+                "original_idle_event_seq": idle_sequence, "automatic_replay": False}
         public = redact_native(result, context["secrets"])
         from packages.adapters.task_resources import retain
         retain(context.get("task_resource_budget"),len(canonical(public).encode()))
-        raw = canonical(public).encode(); artifact = workspace / "desktop-native-result.json"; artifact.write_bytes(raw); artifact.chmod(0o600)
+        raw = canonical(public).encode(); artifact = context["workspace"] / "desktop-native-result.json"; artifact.write_bytes(raw); artifact.chmod(0o600)
         public["raw_artifact_ref"] = {"execution_id": row["id"], "filename": artifact.name,
             "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
-        await self._flush_events(context); OpenCodeBridge._terminal(self, row["id"], status, public)
+        if timed_out:
+            self._event(row["id"], {"type": "desktop_transport_timeout_with_original_result",
+                "session_id": session_id, **result["transport_timeout_receipt"]})
+        OpenCodeBridge._terminal(self, row["id"], status, public)
         self._observe_subscription_response(project_id,row,request,scope,context,profile,messages,prompt)
+        return True
 
     async def request_cancel(self, project_id, execution_id):
         row = self.inspect(project_id, execution_id)

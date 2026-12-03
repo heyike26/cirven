@@ -243,7 +243,15 @@ class QuickSurface {
       window.webContents.setWindowOpenHandler(()=>({action:'deny'}));
       window.webContents.on('will-navigate',(event,url)=>{if(url!==this.urls[name])event.preventDefault();});
       window.webContents.on('will-redirect',event=>event.preventDefault());
-      window.webContents.on('render-process-gone',()=>this._fatal(new Error('快捷窗口暂不可用，请从 Agent 继续。')));
+      window.webContents.on('render-process-gone',()=>{
+        if(name==='annotationOverlay'&&!this.overlayPreparing&&!this.overlayVisible){
+          this.roleFailed[name]=true;
+          this.roleLoaded[name]=false;
+          this._publish();
+          return;
+        }
+        this._fatal(new Error('快捷窗口暂不可用，请从 Agent 继续。'));
+      });
     window.on('close',event=>{if(!this.disposed){event.preventDefault();void this.hide().catch(()=>{});}});
       window.on('closed',()=>{if(!this.disposed)this._fatal(new Error('已绑定的快捷窗口意外关闭。'));});
     }
@@ -260,6 +268,10 @@ class QuickSurface {
     };
     screen.on?.('display-removed',this._displayChanged);screen.on?.('display-metrics-changed',this._displayChanged);
     this.ready=this._loadRole('quickPopover').then(()=>this.get(),error=>{this._fatal(error);return this.get();});
+    // Cold Windows renderer startup can outlast the complete target capture.
+    // Prepare only the hidden local document, independently of popover readiness.
+    // Window geometry, pixels and visibility still require an explicit annotation.
+    void this._loadRole('annotationOverlay').catch(()=>{});
   }
   _loadRole(name){
     if(this.roleLoads[name])return this.roleLoads[name];
@@ -268,7 +280,7 @@ class QuickSurface {
       if(!this._alive()||this.loadFault||window.isDestroyed())return false;
       return window.loadURL(this.urls[name]).then(()=>true);
     }).then(loaded=>{
-      if(!loaded||!this._alive()||this.loadFault||window.isDestroyed())return false;
+      if(!loaded||!this._alive()||this.loadFault||this.roleFailed[name]||window.isDestroyed())return false;
       this.roleLoaded[name]=true;if(name==='quickPopover')this.loaded=true;
       this._publish();return true;
     },error=>{this.roleFailed[name]=true;throw error;});
@@ -706,7 +718,12 @@ class QuickSurface {
         if(this.overlayPreparing===request){this.overlayPreparing=null;if(this._alive())this._publish();}
         return {status:'STALE'};
       }
-      if(!loaded||!this.roleLoaded.annotationOverlay){this.overlayPreparing=null;return {status:'UNAVAILABLE'};}
+      if(!loaded||!this.roleLoaded.annotationOverlay){
+        this.overlayPreparing=null;
+        this.error='操作未完成，内容已保留。请重试或展开对话继续。';
+        this._publish();
+        return {status:'UNAVAILABLE'};
+      }
     }catch(error){
       if(this._current(epoch,draft)&&this.overlayPreparing===request){
         this._showQuick(false);this._fail(error,'操作未完成，内容已保留。请重试或展开对话继续。');

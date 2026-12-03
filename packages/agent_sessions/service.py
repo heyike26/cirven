@@ -50,6 +50,11 @@ from .event_journal import reconcile_tail
 from .message_locations import index_message_event
 
 TERMINAL = {"RETURNED", "FAILED", "CANCELLED", "UNKNOWN_OUTCOME"}
+STARTUP_CONFIGURATION_TIMEOUT = 25 if os.name == 'nt' else None
+STARTUP_HEALTH_TIMEOUT = 35 if os.name == 'nt' else 20
+STARTUP_HEALTH_PROBE_TIMEOUT = .75 if os.name == 'nt' else None
+STARTUP_CAPABILITY_READ_MINIMUM = 35 if os.name == 'nt' else 10
+STARTUP_SKILL_DISCOVERY_WAIT = 15
 
 # A relay admission callback runs on a ProviderWire HTTP worker while async
 # observers use these same durable records. Coordinate the complete bounded
@@ -962,6 +967,58 @@ class AgentSessions:
         context.pop("last_http_error", None)
         return None if not response.content else _json(response.content)
 
+    async def _startup_read(self, context, phase, path, **options):
+        started = time.monotonic()
+        try:
+            result = await self._http(context, 'GET', path, **options)
+        except (Exception, asyncio.CancelledError):
+            context['failed_startup_read'] = {'phase': phase, 'elapsed_ms': round((time.monotonic() - started) * 1000)}
+            raise
+        context.pop('failed_startup_read', None)
+        return result
+
+    async def _startup_capability_pair(self, context, first, second):
+        from packages.domain.task_resource_budget import current_task_resource_budget
+
+        if current_task_resource_budget() is not None:
+            # Keep the existing ordering for owners with shared read reservations.
+            results = []
+            for phase, path, options in (first, second):
+                results.append(await self._startup_read(context, phase, path, **options))
+            return results
+
+        reads = []
+        for phase, path, options in (first, second):
+            # Both GETs use the same exact native client and directory, but a
+            # successful peer must not erase the failing request's diagnostics.
+            observed = {**context}
+            observed.pop('failed_startup_read', None)
+            observed.pop('last_http_error', None)
+            task = asyncio.create_task(self._startup_read(observed, phase, path, **options))
+            reads.append((task, observed))
+        tasks = [task for task, _ in reads]
+        try:
+            results = await asyncio.gather(*tasks)
+        except BaseException as error:
+            for task, observed in reads:
+                if not task.done():
+                    continue
+                matches = (isinstance(error, asyncio.CancelledError) if task.cancelled()
+                           else task.exception() is error)
+                if matches:
+                    for key in ('failed_startup_read', 'last_http_error'):
+                        if key in observed:
+                            context[key] = observed[key]
+                    break
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+        context.pop('failed_startup_read', None)
+        context.pop('last_http_error', None)
+        return results
+
     def _clean(self, context, value):
         return OpenCodeNativeGateway._redact(value, context)
 
@@ -1205,14 +1262,18 @@ class AgentSessions:
             async def readiness():
                 while context["process"].returncode is None:
                     try:
-                        return await self._http(context, "GET", "/global/health")
+                        return await self._startup_read(context, 'health', '/global/health',
+                                                        timeout=STARTUP_HEALTH_PROBE_TIMEOUT)
                     except httpx.TransportError:
                         await asyncio.sleep(.05)
                 raise Conflict("Original CLI exited during startup")
-            health = await asyncio.wait_for(readiness(), timeout=20)
+            health = await asyncio.wait_for(readiness(), timeout=STARTUP_HEALTH_TIMEOUT)
             if health != {"healthy": True, "version": VERSION}:
                 raise Conflict("Original CLI version differs")
-            effective = await self._http(context, "GET", "/config")
+            # A cold Windows kernel can report health before its configuration
+            # is ready. Read this once before any native session mutation.
+            effective = await self._startup_read(context, 'configuration', '/config',
+                                                 timeout=STARTUP_CONFIGURATION_TIMEOUT)
             for key in ("permission", "plugin", "lsp", "autoupdate", "enabled_providers", "mcp", "skills", "model"):
                 if effective.get(key) != config[key]:
                     raise Conflict("Original effective configuration differs: " + key)
@@ -1220,9 +1281,13 @@ class AgentSessions:
             # deadlines. Verified Windows package activation can take over 10s;
             # extend only these startup observations, never mutation/reply POSTs.
             selected_mcp = binding["value"]["native_config_fragment"]["mcp"]
-            startup_deadline = min(130, max(10, max((item["timeout"] for item in selected_mcp.values()), default=0) / 1000 + 10))
-            definitions = await self._http(context, "GET", "/experimental/tool", params={"provider": profile.provider_id, "model": profile.model_id}, timeout=startup_deadline)
-            agents = await self._http(context, "GET", "/agent")
+            longest_mcp_timeout = max((item['timeout'] for item in selected_mcp.values()), default=0) / 1000
+            capability_timeout = min(130, max(STARTUP_CAPABILITY_READ_MINIMUM, longest_mcp_timeout + 10))
+            definitions, agents = await self._startup_capability_pair(context,
+                ('tool_catalog', '/experimental/tool', {'params': {'provider': profile.provider_id,
+                                                                    'model': profile.model_id},
+                                                       'timeout': capability_timeout}),
+                ('agents', '/agent', {'timeout': STARTUP_CAPABILITY_READ_MINIMUM}))
             from packages.adapters.opencode_model_authority import ready as model_authority_ready
             until_ready = asyncio.get_running_loop().time() + 5
             while not model_authority_ready(context['model_authority']['prepared']):
@@ -1257,7 +1322,9 @@ class AgentSessions:
                     'policy_ref': context['workflow']['admission']['policy_ref'],
                     'admission_sha256': digest(context['workflow']['admission']),
                     'aliases_observed': len(expected_aliases), 'qualification': 'LOAD_ONLY_NOT_INFERENCE'})
-            mcp = await self._http(context, "GET", "/mcp", timeout=startup_deadline)
+            mcp, skills = await self._startup_capability_pair(context,
+                ('mcp_status', '/mcp', {'timeout': capability_timeout}),
+                ('skills', '/api/skill', {'timeout': STARTUP_CAPABILITY_READ_MINIMUM}))
             if context.get('native_review'):
                 if context['native_review'].get('prepared'):
                     from packages.adapters.opencode_native_review import ready
@@ -1275,18 +1342,26 @@ class AgentSessions:
                         raise Conflict('The original ordinary context plugin did not confirm loading')
                     await asyncio.sleep(.05)
                 self.native_messages.validate_loaded(manifest, context, definitions, mcp)
-            # Original V2 configuration plugins start asynchronously. Observe
-            # that API until selected sources appear; saved config is not load
-            # evidence, and an absent source remains explicitly unqualified.
-            discovery_deadline = asyncio.get_running_loop().time() + 5
+            # OpenCode's V2 plugins start asynchronously. Begin waiting for any
+            # configured but undiscovered skills after the first valid response.
+            clock = asyncio.get_running_loop().time
+            discovery_deadline = None
             while True:
-                skills = await self._http(context, "GET", "/api/skill")
                 if skills.get("location", {}).get("directory") != directory or not isinstance(skills.get("data"), list):
                     raise Conflict("Original V2 skill discovery has another location or protocol shape")
                 loaded = self._capability_load(binding, definitions, mcp, skills,manifest=manifest)
-                if all(not item["configured_in_original"] or item["loaded_in_original_session"] for item in loaded["skills"]) or asyncio.get_running_loop().time() >= discovery_deadline:
+                if all(not item["configured_in_original"] or item["loaded_in_original_session"] for item in loaded["skills"]):
+                    break
+                if discovery_deadline is None:
+                    discovery_deadline = clock() + STARTUP_SKILL_DISCOVERY_WAIT
+                if discovery_deadline - clock() <= .1:
                     break
                 await asyncio.sleep(.1)
+                remaining = discovery_deadline - clock()
+                if remaining <= 0:
+                    break
+                skills = await self._startup_read(context, 'skills', '/api/skill',
+                                                  timeout=min(STARTUP_CAPABILITY_READ_MINIMUM, remaining))
             self._update(pid, ident, native_skill_discovery=self._clean(context, skills), native_skill_discovery_sha256=digest(skills))
             session = await self._native_session(manifest, context, config)
             self.context_authority.begin(manifest,context,loaded_existing=bool(state['original_session_id']))
@@ -1353,7 +1428,10 @@ class AgentSessions:
                     context['closing'] = True
                     self.active[ident] = context
                     self._update(pid, ident, owner_status="BLOCKED", native_status="UNKNOWN", load_error=type(error).__name__)
-                    self._event(pid, ident, "ORIGINAL_OWNER_START_FAILED", {"error_type": type(error).__name__})
+                    evidence = {'error_type': type(error).__name__}
+                    if 'failed_startup_read' in context:
+                        evidence['readonly_startup'] = context['failed_startup_read']
+                    self._event(pid, ident, "ORIGINAL_OWNER_START_FAILED", evidence)
             except BaseException as reporting_error:
                 context["startup_reporting_error"] = type(reporting_error).__name__
             finally:
@@ -2847,7 +2925,21 @@ class AgentSessions:
             raise
 
     async def _dispose(self, pid, ident, context, *, status):
-        context["closing"] = True
+        cleanup = context.get('cleanup_task')
+        if cleanup is None:
+            initiator = asyncio.current_task()
+            context['closing'] = True
+            cleanup = asyncio.create_task(self._dispose_owner(pid, ident, context, status=status, initiator=initiator))
+            context['cleanup_task'] = cleanup
+
+            def release_failed_cleanup(task):
+                if task.cancelled() or task.exception() is not None:
+                    context.pop('cleanup_task', None)
+
+            cleanup.add_done_callback(release_failed_cleanup)
+        await asyncio.shield(cleanup)
+
+    async def _dispose_owner(self, pid, ident, context, *, status, initiator):
         cleanup_errors=[]
         self.editor_captures.broker.changed()
         binding = context.get('owner_binding') or context
@@ -2865,7 +2957,7 @@ class AgentSessions:
             except Exception:
                 pass
         current = asyncio.current_task()
-        tasks = [context[k] for k in ("listener", "monitor") if context.get(k) and context[k] is not current]
+        tasks = [context[k] for k in ("listener", "monitor") if context.get(k) not in (None, current, initiator)]
         for task in tasks:
             task.cancel()
         if tasks:

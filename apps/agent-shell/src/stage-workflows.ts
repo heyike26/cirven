@@ -36,14 +36,19 @@ export type CoverageImplementationLink=CoverageTarget&{
 export type CoverageActionProof=CoverageResult&{
  proof:'missing'|'unconfirmed'|'stale'|'failed'|'blocked'|'verified';receipt_id?:string;at?:string|null;
 };
+export type CoverageRecoveryTarget={
+ node_id:string;stage_name:string;stage_session_id:string;phase:'cases'|'testing';
+ operation_id:string|null;approval_sha256:string|null;status:string;
+};
 export type CoverageCriterion={
- index:number;text:string;actions:{
+ index:number;text:string;recovery_stages?:CoverageRecoveryTarget[];actions:{
   id:string;method:string;binding:'explicit'|'single'|'design';case:CoverageTarget&CoverageApproval;
   scenarios:(CoverageImplementationLink&{scenario_id:string;path_kind:string;condition:string})[];
   results:CoverageActionProof[];
  }[];
 };
 export type CoverageReport={
+  revision?:number;
   historical:boolean;withdrawn:boolean;retired?:boolean;source_changed?:boolean;ambiguous:boolean;version_uncertain:boolean;sources:{id:string;text?:string|null}[];
   requirements:(CoverageTarget&CoverageApproval&{cases:CoverageCase[];criteria?:CoverageCriterion[];
     implementation?:Partial<Record<CoverageImplementationKind,CoverageImplementationLink[]>>})[];
@@ -53,6 +58,7 @@ export type CoveragePhase='requirements'|'alternatives'|'design'|'development'|'
 export type CoverageState='unverified'|'failed'|'unavailable'|'stale'|'missing'|'review'|'covered';
 export type CoverageOverviewRow=Pick<CoverageQuery,'node_id'|'stage_session_id'|'selector'|'row_id'>&{
   title:string;stage_name:string;states:Partial<Record<CoveragePhase,CoverageState>>;
+  criterion_gaps?:{index:number;cases?:CoverageState;testing?:CoverageState}[];
 };
 export type CoverageOverview={revision:number;phases:CoveragePhase[];pending_sources:number;unavailable_sources:number;rows:CoverageOverviewRow[]};
 export type StageInputSnapshot={node_id:string;stage_session_id:string;status:'approved';artifact:Artifact};
@@ -105,12 +111,20 @@ export type ReworkTarget={id:string;name:string;affected:{id:string;name:string}
 export type ReworkPreview={revision:number;case_ids:string[];targets:ReworkTarget[]};
 export type ReworkEvidence={
  node_id:string;stage_session_id:string;error:string|null;total:number;offset:number;next_offset:number|null;
- records:{id:string;kind:string;case_id:string;action_id?:string;status:string;method?:string;
+ records:(SimulatorEvidence&{id:string;kind:string;case_id:string;action_id?:string;status:string;method?:string;
   path?:string;exit_code?:number;detail?:string;environment?:string;observation?:string;
   at?:string;recorded_at?:string;attachments?:ManualFileReceipt[];bench?:BenchReceipt;server?:string;tool?:string;
   subject?:TestSubject;control?:ContainerContrast;hardware_readback?:HardwareReadback;readback_issue?:ReadbackIssue;
   output_files?:ObservedRuntimeFile[];output_files_match?:boolean;
-  transition_evidence?:DeviceTransitionEvidence;transition_issue?:TransitionIssue}[];
+  transition_evidence?:DeviceTransitionEvidence;transition_issue?:TransitionIssue})[];
+};
+type SimulatorFrames=Partial<Record<'before_sha256'|'after_sha256',string>>;
+export type SimulatorEvidence={
+ simulator_reference_frames?:SimulatorFrames;
+ simulator_observation?:{observation:{framework:'lvgl'|'qt';viewport:[number,number]};frames:SimulatorFrames};
+ simulator_frame_differences?:Partial<Record<keyof SimulatorFrames,{
+  changed_pixels:number;bounds:[number,number,number,number];tiles:number[];
+ }>>;
 };
 export type HardwareReadback={
  source:'connector_reported';device_id:string|null;sampled_at:string|null;dispatched_at:string;received_at:string;observed_preview?:string;
@@ -124,12 +138,21 @@ export type DeviceTransitionEvidence={
 export type TransitionIssue=ReadbackIssue|'before_mismatch'|'before_read_error'|'after_mismatch'
  |'after_read_error'|'wrong_applied_id'|'phase_order';
 type WorkflowEvidence={id:string;kind:string;path?:string;sha256?:string;case_id?:string;design_id?:string;status?:string;server?:string;tool?:string;recorded_at?:string};
-type ConnectorRetry={
-  operation_id:string|null;
-  evidence:{id:string;server:string;tool?:string;case_id?:string;recorded_at?:string;previous:boolean}[];
+export type ConnectorRetryEvidence={
+  id:string;server:string;tool?:string;case_id?:string;recorded_at?:string;previous:boolean;
+};
+type ConnectorRetry={operation_id:string|null;evidence:ConnectorRetryEvidence[]};
+export type ConnectorRetryRecord={
+  operation_id:string;execution_status:string;at:string;kernel:Kernel|null;previous:boolean;
+  evidence:Omit<ConnectorRetryEvidence,'previous'>&{status:'unconfirmed'};
 };
 export type RunStage={
   node_id:string;stage_session_id:string|null;status:string;artifact:Artifact|null;questions:string[];
+  clarification?:{basis_sha256:string;question_operation_id:string|null;questions:string[];follow_up_ids:string[];
+   recorded_input_fields:string[]};
+  clarification_wait?:{id:string;assumption:string;due_at:number;
+   mode?:'model';proposing?:boolean;
+   state:'waiting'|'cancelled'|'answered'|'superseded'|'launched'|'blocked'};
   execution_state?:'running'|'stopping'|'interrupted';
   execution_origin?:{operation_id:string;kernel:Kernel|null;at:string|null;failure_reason?:'result_format'};
   stop_request?:{status:'requested'|'stopped'|'unconfirmed';operation_id:string;request_id:string;at:string};
@@ -174,8 +197,11 @@ export type ExecutionRecord={
   operation_id:string;status:string;at:string;annotation_count:number;
   kernel?:Kernel|null;
   live?:boolean;started_at?:string|null;
+  clarification?:{questions:string[];assumptions:string[];question_operation_id:string|null;
+   timeout?:{id:string;due_at:number;proposal?:{assumption:string;rationale:string;
+    question_numbers:number[];input_sha256:string;sha256:string}}};
   inputs?:{node_id:string;stage_session_id:string;approval_sha256:string}[];
-  evidence:(WorkflowEvidence&ContainerOutput&{
+  evidence:(WorkflowEvidence&ContainerOutput&SimulatorEvidence&{
    action_id?:string;previous_sha256?:string|null;size?:number;exit_code?:number;source_manifest_sha256?:string;input_file_count?:number;
    control?:ContainerContrast;hardware_readback?:HardwareReadback;readback_issue?:ReadbackIssue;
    transition_evidence?:DeviceTransitionEvidence;transition_issue?:TransitionIssue;
@@ -253,7 +279,7 @@ function revisionPath(basis:RevisionBasis,params:Record<string,string>,view:'dif
  return route+'/runs/'+encodeURIComponent(basis.run_id)+'/stages/'+encodeURIComponent(basis.node_id)+'/revision-'+view+'?'+query;
 }
 type DeliveryConfirmation={run_id:string;approval_sha256:string;receipt_sha256:string};
-export type DeliveryBundleReference=DeliveryConfirmation&{bytes:number;chunk_bytes:number;sha256_chunks:string[]};
+export type DeliveryBundleReference=DeliveryConfirmation&{bytes:number;chunk_bytes:number;sha256_chunks:string[];archive_sha256?:string};
 
 function deliveryPath(run:StageRun,stage:RunStage,approval_sha256:string,format:'receipt'|'bundle'|'bundle-reference'|'planning-source'|'confirmation'|'observation'){
   const query=new URLSearchParams({project_id:run.project_id,conversation_id:stage.stage_session_id!,approval_sha256});
@@ -342,6 +368,11 @@ export const stageApi={
     const query=new URLSearchParams({project_id:run.project_id,conversation_id:stage.stage_session_id!,operation_id});
     return api.request<ExecutionRecord>(route+'/runs/'+encodeURIComponent(run.id)+'/stages/'+encodeURIComponent(stage.node_id)+'/execution-record?'+query,'GET',undefined,signal);
   },
+  connectorRetryRecord(run:StageRun,stage:RunStage,id:string,signal:AbortSignal){
+    const query=new URLSearchParams({project_id:run.project_id,conversation_id:stage.stage_session_id!,evidence_id:id});
+    return api.request<ConnectorRetryRecord>(route+'/runs/'+encodeURIComponent(run.id)+'/stages/'+
+      encodeURIComponent(stage.node_id)+'/connector-retry-record?'+query,'GET',undefined,signal);
+  },
   benchFirmware(run:StageRun,stage:RunStage,action:{caseId:string;id:string},signal:AbortSignal){
     const query=new URLSearchParams({project_id:run.project_id,conversation_id:stage.stage_session_id!});
     query.set('case_id',action.caseId);query.set('action_id',action.id);
@@ -366,6 +397,12 @@ export const stageApi={
       project_id:run.project_id,conversation_id:stage.stage_session_id,expected_revision:run.revision,
       operation_id,node_id:stage.node_id,action,payload:sourceType==='requirement'?{text,source_type:sourceType}:{text}
     });
+  },
+  prepareDialogue(run:StageRun,stage:RunStage,signal:AbortSignal){
+    return api.request<{status:'preparing'|'ready'|'busy'|'unavailable'}>(
+      route+'/runs/'+encodeURIComponent(run.id)+'/dialogue-prepare','POST',{
+        project_id:run.project_id,conversation_id:stage.stage_session_id,node_id:stage.node_id
+      },signal,false);
   },
   ask(run:StageRun,stage:RunStage,question:string,reference:DialogueReference|undefined,operation_id:string){
     return api.request<StageRun>(route+'/runs/'+encodeURIComponent(run.id)+'/dialogue','POST',{

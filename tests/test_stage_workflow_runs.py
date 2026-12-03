@@ -439,7 +439,7 @@ def test_delivery_manifest_differences_follow_only_the_affected_reuse_branch():
 
 def test_approval_requires_each_grouped_source_to_reach_its_own_test_action(client):
     from copy import deepcopy
-    from test_engineering_stage_contracts import APPROVED, INPUT
+    from test_engineering_stage_contracts import APPROVED, INPUT, add_specialty_actions
 
     owner = scope(client)
     define(client,owner,[{**node('R'),'kind':'requirements'},{**node('T',['R']),'kind':'cases'}])
@@ -453,7 +453,7 @@ def test_approval_requires_each_grouped_source_to_reach_its_own_test_action(clie
         if ctx['kind']=='requirements':
             row = artifact['items'][0]
             artifact['items'] = [row]
-            row.update(source_ur=['UR-001','UR-002'],surfaces=[],acceptance=['显示运行状态'])
+            row.update(source_ur=['UR-001','UR-002'],surfaces=['frontend'],acceptance=['界面显示运行状态'])
             if strengthened:
                 assert any('多条原文' in issue for issue in ctx['approval_feedback'])
                 row['acceptance'].append('保存独立启动日志')
@@ -462,9 +462,9 @@ def test_approval_requires_each_grouped_source_to_reach_its_own_test_action(clie
             approved, = ctx['approved_by_kind']['requirements']['items']
             assert approved['source_acceptance'][1] == {'source_id':'UR-002','criteria':[2]}
             row, = artifact['items']
-            row.update(requirement_ids=['OR-1'],coverage=['runtime'],
-                       coverage_refs=[{'coverage':'runtime','action_id':'observe'}],
+            row.update(requirement_ids=['OR-1'],
                        acceptance_refs=[{'requirement_id':'OR-1','criterion':1,'action_id':'observe'}])
+            add_specialty_actions(row)
             if second_action:
                 assert any('第 2 条通过标准' in issue for issue in ctx['approval_feedback'])
                 row['actions'].append({'id':'boot-log','method':'manual_observation','instruction':'打开启动日志',
@@ -488,7 +488,7 @@ def test_approval_requires_each_grouped_source_to_reach_its_own_test_action(clie
 @pytest.mark.parametrize("version", ["cirven.engineering-stages.v16", None],ids=["v16","current"])
 def test_coverage_and_review_require_an_observation_for_each_requirement(client, version):
     from copy import deepcopy
-    from test_engineering_stage_contracts import APPROVED, INPUT, add_log_acceptance
+    from test_engineering_stage_contracts import APPROVED, INPUT, add_log_acceptance, add_specialty_actions
 
     owner = scope(client)
     define(client,owner,[{**node("R"),"kind":"requirements"},{**node("T",["R"]),"kind":"cases"}])
@@ -499,10 +499,13 @@ def test_coverage_and_review_require_an_observation_for_each_requirement(client,
     def execute(context):
         artifact = deepcopy(APPROVED[context["kind"]])
         first = artifact["items"][0]
-        if context["kind"] == "requirements":
+        if context["kind"] == "requirements" and version:
             first["surfaces"] = []
-        else:
-            first.update(coverage=["runtime"],coverage_refs=[{"coverage":"runtime","action_id":"observe"}])
+        elif context["kind"] == "cases":
+            if version:
+                first.update(coverage=["runtime"],coverage_refs=[{"coverage":"runtime","action_id":"observe"}])
+            else:
+                add_specialty_actions(first)
             first["acceptance_refs"] = [{"requirement_id":"OR-1","criterion":1,"action_id":"observe"}]
             if context["operation_id"] == "declare-duplicate":
                 first["acceptance_refs"].append({"requirement_id":"OR-2","criterion":1,"action_id":"observe"})
@@ -545,13 +548,14 @@ def test_coverage_and_review_require_an_observation_for_each_requirement(client,
 
 
 def design_coverage_fixtures(client, prefix="design-coverage"):
+    from packages.dynamic_workflow.stage_contracts import CONTRACT_VERSION
     from test_engineering_stage_contracts import INPUT, decision_workflow_fixture, scenario
     from copy import deepcopy
 
     store = client.app.state.stage_workflows
     owner = scope(client,"设计逐项覆盖")
     run = start(client,owner,definition="default",op=prefix+"-run")
-    assert run["contract_version"]=="cirven.engineering-stages.v18"
+    assert run["contract_version"] == CONTRACT_VERSION
     stages = decision_workflow_fixture()
     stages["requirements"]["items"][1]["acceptance"] = ["启动日志含当前运行时间"]
     first, recovery = stages["alternatives"]["items"][-2:]
@@ -582,12 +586,25 @@ def design_coverage_fixtures(client, prefix="design-coverage"):
 @pytest.mark.parametrize("engine", [None,"opencode","claude-code"], ids=["direct","opencode","claude-code"])
 def test_design_approval_requires_all_pinned_actions_and_leaf_criteria(client, monkeypatch, request, engine):
     from copy import deepcopy
+    import os
+    from pathlib import Path
     from packages.dynamic_workflow import kernel_settings, stage_kernel
     from test_stage_kernel import local_gateway
 
-    if engine and not kernel_settings.bundled(engine):
-        pytest.skip("Native workflow kernel is unavailable")
     store = client.app.state.stage_workflows
+    route_revision = 0
+    if engine and not kernel_settings.bundled(engine):
+        source = os.getenv('CIRVEN_QA492_CLAUDE')
+        if engine != 'claude-code' or not source:
+            pytest.skip("Native workflow kernel is unavailable")
+        checksum = 'e6652f9170a07df45f1db3e0520f1df0f7b385181ff74f70f49398a67b5fd320'
+        reviewed = Path(source)
+        assert kernel_settings.executable_digest(reviewed) == checksum
+        binary = kernel_settings.select_binary(store.data_dir,engine,checksum)
+        binary.parent.mkdir(parents=True)
+        os.link(reviewed,binary)
+        kernel_settings.install(store.data_dir,engine,0,source,checksum,'2.1.332')
+        route_revision = 1
     owner,run,design = design_coverage_fixtures(client)
     proposal = None
     requests = []
@@ -600,8 +617,10 @@ def test_design_approval_requires_all_pinned_actions_and_leaf_criteria(client, m
         url, _ = gateway.__enter__()
         request.addfinalizer(lambda: gateway.__exit__(None,None,None))
         monkeypatch.setattr(stage_kernel,"TIME_LIMIT",45)
-        kernel_settings.save_route(store.data_dir,engine,0,dict(endpoint=url+("/v1" if engine=="opencode" else ""),
-            model="cirven-design-coverage-fixture",credential_env="",allow_http=False))
+        kernel_settings.save_route(store.data_dir,engine,route_revision,dict(
+            endpoint=url+("/v1" if engine=="opencode" else ""),
+            model="cirven-design-coverage-fixture" if engine=="opencode" else "claude-sonnet-4-6",
+            credential_env="",allow_http=False))
         run = ok(action(client,owner,run,"pin-design-kernel","configure",{"kernel":engine}))
         store.executor = stage_kernel.execute_stage
     else:
@@ -665,7 +684,8 @@ def test_execution_log_identifies_when_a_new_artifact_is_visible(client):
         ('reading-partial', lambda _: {'artifact': {**original, 'questions': ['确认格式？']}}, 'needs_input', True),
     ):
         store.executor = executor
-        run = ok(action(client, owner, run, op, 'execute'))
+        payload = {'user_input':{'answer':'采用 ISO 8601'}} if op == 'reading-identical' else None
+        run = ok(action(client, owner, run, op, 'execute', payload))
         stage = run['stages'][0]
         assert stage['status'] == status
         assert stage['log'][-1]['operation_id'] == op
@@ -674,6 +694,81 @@ def test_execution_log_identifies_when_a_new_artifact_is_visible(client):
             assert stage['artifact'] == original
     staged = ok(client.get(ROOT+'/runs/'+run['id'],params=owner))['stages'][0]
     assert staged['log'][-1] == stage['log'][-1]
+
+
+@pytest.mark.parametrize('choice',['answer','assumption','form'])
+def test_clarification_requires_fresh_bound_input_before_repeat(client,choice):
+    owner = scope(client)
+    define(client,owner,[node('A'),node('B',['A'])])
+    run = start(client,owner)
+    service = client.app.state.stage_workflows
+    original = sample('保留澄清前的稿件')
+    calls = []
+
+    def execute(ctx):
+        calls.append(ctx)
+        if ctx['operation_id'] in ('ask','ask-again'):
+            return {'questions':['采用何种时间格式？']}
+        if ctx['operation_id']=='fail-once':
+            raise RuntimeError('内核暂不可用')
+        return {'artifact':original}
+
+    service.executor = execute
+    run = ok(action(client,owner,run,'draft','execute',{'user_input':{'answer':'原始输入'}}))
+    child = {**owner,'conversation_id':run['stages'][0]['stage_session_id']}
+    run = ok(action(client,child,run,'old-requirement','supplement',{'text':'原执行应保留日志'}))
+    run = ok(action(client,owner,run,'ask','execute'))
+    stage = run['stages'][0]
+    assert stage['status']=='needs_input' and stage['artifact']==original
+    view = stage['clarification']
+    assert view['question_operation_id']=='ask' and not view['follow_up_ids']
+    url = ROOT+'/runs/'+run['id']
+
+    for key, payload in {
+        'blank':{},
+        'cosmetic':{'user_input':{'answer':'  原始输入  ','unrelated':'不相关'}},
+        'old-assumption':{'clarification_assumption':{'basis_sha256':'0'*64,'text':'采用 UTC'}},
+    }.items():
+        assert action(client,owner,run,key,'execute',payload).status_code==409
+    assert ok(client.get(url,params=child))==run and len(calls)==2
+    with service.store.connect() as db:
+        assert not db.execute("SELECT 1 FROM stage_workflow_operations WHERE operation_id IN "
+                              "('blank','cosmetic','old-assumption')").fetchone()
+
+    fresh = {}
+    if choice=='answer':
+        run = ok(action(client,child,run,'withdraw-me','supplement',{'text':'不用这条答复'}))
+        run = ok(action(client,child,run,'withdraw-answer','withdraw_supplement',{'id':'withdraw-me'}))
+        assert not run['stages'][0]['clarification']['follow_up_ids']
+        run = ok(action(client,child,run,'new-answer','supplement',{'text':'采用 ISO 8601'}))
+    elif choice=='assumption':
+        fresh = {'clarification_assumption':{'basis_sha256':view['basis_sha256'],'text':'采用 UTC'}}
+    else:
+        fresh = {'user_input':{'answer':'采用带时区的 ISO 8601'}}
+    run = ok(action(client,owner,run,'fail-once','execute',fresh))
+    assert run['stages'][0]['status']=='failed'
+    assert run['stages'][0]['questions']==view['questions']
+    if choice=='form':
+        assert action(client,owner,run,'erase-prior-answer','execute',{'user_input':{'answer':''}}).status_code==409
+    run = ok(action(client,owner,run,'ask-again','execute'))
+    second = run['stages'][0]['clarification']
+    assert second['basis_sha256']!=view['basis_sha256'] and not second['follow_up_ids']
+    assert calls[-1]['clarification']['basis_sha256']==view['basis_sha256']
+    assert action(client,owner,run,'repeat-new-question','execute').status_code==409
+    if choice=='assumption':
+        assert action(client,owner,run,'repeat-old-assumption','execute',fresh).status_code==409
+        fresh['clarification_assumption']['basis_sha256']=second['basis_sha256']
+    else:
+        run = ok(action(client,child,run,'current-answer','supplement',{'text':'采用当前明确的 ISO 8601'}))
+        fresh = {}
+    run = ok(action(client,owner,run,'continue-current','execute',fresh))
+    assert run['stages'][0]['status']=='review'
+    result = ok(client.get(url+'/stages/A/execution-record',params={**child,'operation_id':'continue-current'}))
+    assert result['clarification']['question_operation_id']=='ask-again'
+    if choice=='assumption':
+        assert result['clarification']['assumptions']==['采用 UTC']
+    assert action(client,owner,run,'ignore-review','approve',{}).status_code==409
+    assert ok(action(client,owner,run,'confirm-review','approve'))['active_node_id']=='B'
 
 
 def test_project_owner_snapshot_review_and_stage_context(client):
@@ -1084,6 +1179,16 @@ def test_connector_retry_requires_the_current_evidence_acknowledgement(client,tm
     reading = ROOT+'/runs/'+run['id']+'/stages/A/execution-record'
     original = ok(client.get(reading,params={**child,'operation_id':'original'}))
     assert len(original['evidence'])==2
+    retry_record = ROOT+'/runs/'+run['id']+'/stages/A/connector-retry-record'
+    for item in uncertain:
+        query = {**child,'evidence_id':item['id']}
+        response = client.get(retry_record,params=query)
+        actual = ok(response)
+        assert response.headers['cache-control']=='no-store'
+        assert actual['operation_id']=='original' and actual['execution_status']=='failed' and not actual['previous']
+        assert actual['evidence']=={field:item[field] for field in ('id','server','tool','status','recorded_at')}
+        assert client.get(retry_record,params={**owner,'evidence_id':item['id']}).status_code==404
+        assert client.get(retry_record,params={**query,'evidence_id':'0'*32}).status_code==404
     ack = {'operation_id':'original','evidence_ids':[item['id'] for item in uncertain]}
     refused = (
         {},
@@ -1100,6 +1205,7 @@ def test_connector_retry_requires_the_current_evidence_acknowledgement(client,tm
     assert accepted['stages'][0]['status']=='review'
     assert ok(action(client,child,failed,'confirmed','execute',request))==accepted
     assert calls==['original','confirmed']
+    assert client.get(retry_record,params={**child,'evidence_id':uncertain[0]['id']}).status_code==404
     started = next(event for event in accepted['stages'][0]['log'] if event['event']=='started' and event['operation_id']=='confirmed')
     assert started['connector_retry_ack']=={**ack,'evidence_ids':sorted(ack['evidence_ids'])}
     assert ok(client.get(reading,params={**child,'operation_id':'original'}))==original
@@ -1146,6 +1252,12 @@ def test_connector_retry_follows_a_revised_node_and_protects_original_scope(clie
     summary = {'operation_id':None,'evidence':[{
         'id':record['id'],'server':'meter','tool':'observe','previous':True,'recorded_at':record['recorded_at']}]}
     assert stage['connector_retry']==summary
+    retry_record=ROOT+'/runs/'+run['id']+'/stages/A/connector-retry-record'
+    query={**fresh,'evidence_id':record['id']}
+    origin=ok(client.get(retry_record,params=query))
+    assert origin['previous'] and origin['operation_id']=='initial-tool'
+    assert origin['evidence']['id']==record['id'] and origin['evidence']['status']=='unconfirmed'
+    assert client.get(retry_record,params={**original_scope,'evidence_id':record['id']}).status_code==404
     assert ok(client.get(ROOT,params=fresh))['runs'][0]==run
     assert ok(client.get(reading,params=operation))==original
 
@@ -1157,12 +1269,14 @@ def test_connector_retry_follows_a_revised_node_and_protects_original_scope(clie
     latest = {**owner,'conversation_id':run['stages'][0]['stage_session_id']}
     run = ok(action(client,latest,run,'add-meter-back','configure',{'capabilities':caps}))
     assert run['stages'][0]['connector_retry']==summary
+    assert ok(client.get(retry_record,params={**latest,'evidence_id':record['id']}))==origin
 
     destination = ok(client.post('/api/projects',json={'name':'Separate history archive'}))['id']
     with service.store.connect() as db:
         db.execute('UPDATE conversation_threads SET project_id=? WHERE conversation_id=?',
                    (destination,original_scope['conversation_id']))
     assert client.get(reading,params=operation).status_code==404
+    assert client.get(retry_record,params={**latest,'evidence_id':record['id']}).status_code==404
     run = ok(client.get(ROOT+'/runs/'+run['id'],params=latest))
     assert run['stages'][0]['connector_retry']=={'operation_id':None,'evidence':[{
         'id':record['id'],'server':'meter','previous':True}]}
@@ -1796,10 +1910,23 @@ def test_default_eight_stages_actual_file_failed_check_rework_and_download(clien
     reference=ok(client.get(ref_url,params=delivery_query))
     block=1024**2
     assert reference=={'run_id':run['id'],'approval_sha256':delivery['approval_sha256'],
-        'receipt_sha256':receipt_sha256,
+        'receipt_sha256':receipt_sha256,'archive_sha256':hashlib.sha256(handoff.content).hexdigest(),
         'bytes':len(handoff.content),'chunk_bytes':block,
         'sha256_chunks':[hashlib.sha256(handoff.content[offset:offset+block]).hexdigest()
                          for offset in range(0,len(handoff.content),block)]}
+    windows_layout = BytesIO()
+    with ZipFile(BytesIO(handoff.content)) as canonical_bundle, ZipFile(windows_layout, 'w') as legacy_bundle:
+        for member in canonical_bundle.infolist():
+            member_bytes = canonical_bundle.read(member)
+            if member.external_attr >> 16 != 0o100755:
+                member.create_system = 0
+            legacy_bundle.writestr(member, member_bytes)
+    legacy = ok(client.get(ref_url, params={**delivery_query, 'layout': 'legacy-windows'}))
+    assert legacy['archive_sha256'] == hashlib.sha256(windows_layout.getvalue()).hexdigest()
+    assert legacy['archive_sha256'] != reference['archive_sha256']
+    assert legacy['receipt_sha256'] == reference['receipt_sha256']
+    if with_observation:
+        assert len(reference['sha256_chunks']) > 1
     assert client.get(ref_url,params={**delivery_query,**other}).status_code==404
     assert client.get(ref_url,params={**delivery_query,'approval_sha256':'0'*64}).status_code==404
     file_query = {**delivery_query,'item_id':receipt['files'][0]['item_id']}
@@ -2345,9 +2472,15 @@ def prepare_shared_development_rework(client):
         elif kind == 'alternatives':
             for decision in artifact['items']:
                 decision['requirement_ids'] = ['OR-1']
+            artifact['items'][-1]['criterion_refs'] = [
+                {'requirement_id':'OR-1','criterion':1,'approach':'从启动入口发出并记录就绪状态'},
+            ]
         elif kind == 'cases':
             row.update(requirement_ids=['OR-1'],coverage=['runtime'],
-                       coverage_refs=[{'coverage':'runtime','action_id':'observe'}])
+                       coverage_refs=[{'coverage':'runtime','action_id':'observe'}],
+                       acceptance_refs=[{'requirement_id':'OR-1','criterion':1,'action_id':'observe'}],
+                       actions=[{'id':'observe','method':'manual_observation',
+                                 'instruction':'启动程序并检查就绪信号','expected':'程序进入就绪状态'}])
         elif kind == 'design':
             row.update(requirement_ids=['OR-1'],directory=program,implementation_files=[program],
                        behavior_scenarios=[scenario('S-1','OR-1','observe')])
@@ -2451,8 +2584,12 @@ def test_rework_reopens_later_dependent_tests_and_delivery(client,monkeypatch,le
     assert stage(run,'independent') == stage(original,'independent')
     if legacy_state:
         projected = dict(stage(run,'field'))
+        original_field = dict(stage(original,'field'))
         assert projected.pop('test_input_issues')=={'TC-1':['TC-1 的已审测试依据待复核']}
-        assert projected==stage(original,'field') and stage(run,'ship')==stage(original,'ship')
+        if 'test_verdicts' in original_field:
+            assert original_field.pop('test_verdicts') == {'TC-1':'passed'}
+            assert projected.pop('test_verdicts') == {'TC-1':'stale'}
+        assert projected==original_field and stage(run,'ship')==stage(original,'ship')
     else:
         assert stage(run,'field')['status']==stage(run,'ship')['status']=='pending'
     run = ok(action(client,owner,run,'repair-shared-dev','execute'))
@@ -2699,7 +2836,7 @@ def test_last_approval_cannot_close_with_a_stale_independent_branch(client,monke
 
     with monkeypatch.context() as legacy:
         legacy.setattr(StageRuns,'_dependent_stages',staticmethod(lambda nodes,index:[index]))
-        legacy.setattr(StageRuns,'_recheck_stages',lambda self,db,run:{})
+        legacy.setattr(StageRuns,'_recheck_stages',lambda self,db,run,**options:{})
         source = {**owner,'conversation_id':upstream['stage_session_id']}
         run = ok(action(client,source,run,'open-legacy-source','revise',{'text':'新版上游'},node_id='upstream'))
         run = ok(action(client,owner,run,'execute-new-source','execute'))
@@ -3931,8 +4068,15 @@ def test_issued_delivery_checks_the_original_automatic_test_receipt(client,monke
             assert run['stages'][1]['artifact']==old_case['artifact']
             assert run['stages'][1]['approval_sha256']!=old_case['approval_sha256']
         if older_approval or mode=='legacy-valid':
-            # Issue the fixture using the previous tool-proof acceptance policy.
-            legacy.setattr(workspace,'verified_check_receipts',lambda data,scope,records,operations:set(records))
+            # Recreate the old scope rule with the real original receipt and file checks.
+            verify_checks = workspace.verified_check_receipts
+
+            def verify_historical_receipt(data, scope, records, operations, *, require_latest=False, cases=None):
+                if cases is None:
+                    return verify_checks(data,scope,records,[*operations,'first-check'])
+                return verify_checks(data,scope,records,[*operations,'first-check'],cases=cases)
+
+            legacy.setattr(workspace,'verified_check_receipts',verify_historical_receipt)
             run = run_action(run,'legacy-summary' if older_approval else 'valid-summary','execute')
         if mode=='legacy-valid':
             make_inputs_legacy(run,{'first-check','valid-summary'})
@@ -4036,7 +4180,7 @@ def test_issued_delivery_checks_the_original_automatic_test_receipt(client,monke
 @pytest.mark.parametrize('fault',['missing-case','missing-check','missing-manual'])
 def test_issued_delivery_rejects_incomplete_test_coverage(client, monkeypatch, fault):
     from copy import deepcopy
-    from packages.dynamic_workflow import stage_runs, stage_workspace as workspace
+    from packages.dynamic_workflow import stage_delivery, stage_runs, stage_workspace as workspace
     from packages.dynamic_workflow.stage_contracts import SCENARIO_V4_CONTRACT_VERSION
     from test_engineering_stage_contracts import APPROVED
 
@@ -4099,6 +4243,11 @@ def test_issued_delivery_rejects_incomplete_test_coverage(client, monkeypatch, f
             importer.setattr(stage_runs,'apply_manual_checks',lambda *_args,**_kwargs:None)
         run = apply(run,'test-incomplete','execute')
         run = apply(run,'approve-incomplete-test','approve')
+        if fault=='missing-case':
+            rejected = action(client,owner,run,'reject-missing-case-before-delivery','execute')
+            assert rejected.status_code==409 and 'TC-2' in rejected.text
+            # The historical fixture represents a package issued before this intake gate.
+            importer.setattr(stage_delivery,'require_delivery_test_coverage',lambda *_args:None)
         run = apply(run,'prepare-delivery','execute')
         run = apply(run,'issue-delivery','approve')
 
@@ -4423,7 +4572,7 @@ def test_coverage_keeps_each_approved_observation_bound_to_its_own_real_receipt(
     import sqlite3
 
     from packages.dynamic_workflow import stage_workspace as workspace
-    from test_engineering_stage_contracts import APPROVED, INPUT
+    from test_engineering_stage_contracts import APPROVED
 
     owner = scope(client)
     define(client,owner,[{**node('R'),'kind':'requirements'}, {**node('C',['R']),'kind':'cases'},
@@ -4439,10 +4588,11 @@ def test_coverage_keeps_each_approved_observation_bound_to_its_own_real_receipt(
         item = artifact['items'][0]
         check = {'id':'check','method':'text_equals','path':'status.txt','expected':'ready'}
         if kind=='requirements':
-            for index,row in enumerate(artifact['items'],1):
-                row.update(title=f'观察 {index}',acceptance=[f'完成实际检查 {index}'],surfaces=[])
+            for row, criterion in zip(artifact['items'], ['本地运行记录为 ready','程序正常启动']):
+                row.update(title=criterion,description=criterion,acceptance=[criterion],surfaces=[])
         elif kind=='cases':
-            manual, = item['actions']
+            manual = {'id':'observe','method':'manual_observation',
+                      'instruction':'启动程序并观察其就绪信号','expected':'程序正常启动'}
             item.update(coverage=['runtime'],coverage_refs=[{'coverage':'runtime','action_id':'observe'}],
                         acceptance_refs=[{'requirement_id':'OR-1','criterion':1,'action_id':'check'},
                                          {'requirement_id':'OR-2','criterion':1,'action_id':'observe'}],
@@ -4458,7 +4608,8 @@ def test_coverage_keeps_each_approved_observation_bound_to_its_own_real_receipt(
 
     service.executor = execute
     for ident in ('R','C'):
-        run = ok(action(client,owner,run,'prepare-'+ident,'execute',{'user_input':INPUT} if ident=='R' else {}))
+        source = {'ur':'读取本地运行记录\n验证程序能够启动'}
+        run = ok(action(client,owner,run,'prepare-'+ident,'execute',{'user_input':source} if ident=='R' else {}))
         run = ok(action(client,owner,run,'approve-'+ident,'approve'))
     run = ok(action(client,owner,run,'actual-file-check','execute'))
     req = {**owner,'conversation_id':run['stages'][0]['stage_session_id']}
@@ -5313,10 +5464,11 @@ def test_direct_program_identity_survives_scope_checks_and_delivery(client, monk
     from copy import deepcopy
     from hashlib import sha256
     from io import BytesIO
-    from zipfile import ZipFile
-    from packages.dynamic_workflow import kernel_settings, stage_kernel, stage_suite, stage_workspace
+    from types import SimpleNamespace
+    from zipfile import ZipFile, ZipInfo
+    from packages.dynamic_workflow import kernel_settings, stage_delivery, stage_kernel, stage_suite, stage_workspace
     from packages.dynamic_workflow.stage_contracts import SOURCE_REVIEW_V15_CONTRACT_VERSION
-    from test_engineering_stage_contracts import APPROVED, INPUT, scenario
+    from test_engineering_stage_contracts import APPROVED, scenario
     from test_engineering_stage_suite import IMAGE, configured
     from test_stage_kernel import local_gateway
 
@@ -5340,17 +5492,22 @@ def test_direct_program_identity_survives_scope_checks_and_delivery(client, monk
         artifact = deepcopy(APPROVED[kind])
         item = artifact['items'][0]
         if kind=='requirements':
-            item['surfaces'] = []
+            item.update(surfaces=[],description='程序处理启动输入',
+                        acceptance=['正常输入输出 ready，无效输入输出 retry 并退出'])
             artifact['items'] = [item]
         elif kind=='alternatives':
             for decision in artifact['items']:
                 decision['requirement_ids'] = ['OR-1']
+            artifact['items'][-1]['criterion_refs'] = [
+                {'requirement_id':'OR-1','criterion':1,'approach':'通过标准输入分流启动信号并返回规定退出码'},
+            ]
         elif kind=='cases':
             approved_check = deepcopy(action_plan)
             if ctx['operation_id']=='report-from-print':
                 approved_check.pop('subject_path')
                 approved_check.update(argv=['/bin/echo','ready'])
             item.update(requirement_ids=['OR-1'],actions=[approved_check],coverage=['runtime'],
+                        acceptance_refs=[{'requirement_id':'OR-1','criterion':1,'action_id':'direct'}],
                         coverage_refs=[{'coverage':'runtime','action_id':'direct'}])
         elif kind=='design':
             output = shortcut if ctx['operation_id']=='omit-tested-program' else path
@@ -5389,7 +5546,10 @@ def test_direct_program_identity_survives_scope_checks_and_delivery(client, monk
                 output = BytesIO()
                 with ZipFile(output,'w') as archive:
                     for name in names:
-                        archive.writestr(name,program)
+                        member = ZipInfo(name)
+                        member.create_system = 3
+                        member.external_attr = 0o100755 << 16
+                        archive.writestr(member,program)
                 package = stage_workspace.file_write_bytes(ctx,'delivery.zip',output.getvalue(),old_zip)
                 if op=='ambiguous-program':
                     artifact['items'].append({**item,'id':'exact','path':path,
@@ -5409,7 +5569,7 @@ def test_direct_program_identity_survives_scope_checks_and_delivery(client, monk
             run = ok(action(client,owner,run,'omit-tested-program','execute'))
             assert any('dist/device 未对应' in issue for issue in run['stages'][4]['approval_issues'])
             assert action(client,owner,run,'reject-planned-shortcut','approve').status_code==409
-        first_requirement = {'ur':INPUT['ur'].splitlines()[0]}
+        first_requirement = {'ur':'验证程序收到启动输入后返回相应结果'}
         run = ok(action(client,owner,run,'execute-'+kind,'execute',
                         {'user_input':first_requirement} if kind=='requirements' else {}))
         run = ok(action(client,owner,run,'approve-'+kind,'approve'))
@@ -5420,7 +5580,8 @@ def test_direct_program_identity_survives_scope_checks_and_delivery(client, monk
         run = ok(action(client,owner,run,'restore-program','execute'))
     test_stage = run['stages'][6]
     assert test_stage['status']=='review' and not test_stage['approval_issues']
-    check, = [record for record in test_stage['verified_evidence'] if record['kind']=='check']
+    checks = [record for record in test_stage['verified_evidence'] if record['kind']=='check']
+    check, = [record for record in checks if record['status']=='passed']
     assert check['subject']['sha256']==sha256(program.encode()).hexdigest()
     assert check['subject']['approval_sha256']==run['stages'][5]['approval_sha256']
     development = run['stages'][5]['stage_session_id']
@@ -5470,7 +5631,24 @@ def test_direct_program_identity_survives_scope_checks_and_delivery(client, monk
         assert refreshed['active_node_id']=='delivery' and not refreshed['stages'][-1].get('approval_sha256')
     run = ok(action(client,owner,run,'swap-package-member','execute'))
     assert action(client,owner,run,'reject-swapped-package','approve').status_code==409
-    run = ok(action(client,owner,run,'alias-and-exact-program','execute'))
+    with monkeypatch.context() as suite_driver:
+        # The alias changes the unpacked manifest, so the delivery adapter must
+        # replay the program. Scope the controlled driver to the OCI adapter.
+        real_subprocess = stage_suite.subprocess
+        native_popen = real_subprocess.Popen
+        _, calls = configured.__wrapped__(tmp_path,suite_driver)
+        driver = SimpleNamespace(**vars(real_subprocess))
+        suite_driver.setattr(real_subprocess,'Popen',native_popen)
+        suite_driver.setattr(stage_suite,'subprocess',driver)
+        count_before = len(calls())
+        run = ok(action(client,owner,run,'alias-and-exact-program','execute'))
+        assert run['stages'][-1]['status']=='review', run['stages'][-1]['error']
+        replays = [entry for entry in calls()[count_before:] if entry['cmd'][0]=='run']
+        # Older root code approves the exact file without re-executing an archive.
+        if hasattr(stage_delivery,'verify_delivery_execution'):
+            proofs = [record for record in run['stages'][-1]['verified_evidence'] if record.get('release_replay')]
+            assert len(replays) == 2 and len(proofs) == 1
+            assert proofs[0]['status'] == 'passed' and proofs[0]['release_replay']['test_receipt_id'] == check['id']
     run = ok(action(client,owner,run,'approve-tested-package','approve'))
     delivery = run['stages'][-1]
     prefix = ROOT+'/runs/'+run['id']+'/stages/delivery/'
@@ -5495,18 +5673,19 @@ DELIVERY_GUIDE, DELIVERY_PROGRAM = 'release/guide.md','release/program.bin'
 DELIVERY_MANUAL, DELIVERY_BINARY = '已确认的用户手册','approved binary test fixture'
 
 
-def prepare_required_delivery(client, version, prefix='required'):
+def prepare_required_delivery(client, version, prefix='required', *, stop_before_observations=False):
     from copy import deepcopy
     from hashlib import sha256
     from io import BytesIO
     from zipfile import ZipFile
     from packages.dynamic_workflow import stage_workspace as files
     from packages.dynamic_workflow.stage_contracts import DELIVERY_PATH_CONTRACT_VERSIONS
-    from test_engineering_stage_contracts import APPROVED, INPUT, add_log_acceptance, scenario
+    from test_engineering_stage_contracts import APPROVED, add_log_acceptance, scenario
 
     owner = scope(client,'Required delivery files')
     run = start(client,owner,definition='default',op=prefix+'-run',stored_version=version)
     required = version in DELIVERY_PATH_CONTRACT_VERSIONS
+    source = {'ur':'检查本地交付文件清单\n记录本次启动时间'}
     guide, program = DELIVERY_GUIDE, DELIVERY_PROGRAM
     manual, binary = DELIVERY_MANUAL, DELIVERY_BINARY
 
@@ -5515,11 +5694,21 @@ def prepare_required_delivery(client, version, prefix='required'):
         artifact = deepcopy(APPROVED[kind])
         item = artifact['items'][0]
         if kind=='requirements':
-            item.update(surfaces=[],description=f'交付 {guide} 和 {program}')
+            item.update(surfaces=[],description=f'交付 {guide} 和 {program}',
+                        acceptance=['交付校验工具可读取完整的文件清单'])
+            artifact['items'][1].update(description='保存本次启动记录',acceptance=['启动记录包含本次时间'])
             if required:
                 item['delivery_paths'] = [guide,program]
+        elif kind=='alternatives':
+            artifact['items'][-1]['criterion_refs'] = [
+                {'requirement_id':'OR-1','criterion':1,'approach':'依路径核对交付清单中的所有文件'},
+                {'requirement_id':'OR-2','criterion':1,'approach':'从本次运行生成的日志提取启动时间'},
+            ]
         elif kind=='cases':
-            item.update(coverage=['runtime'],coverage_refs=[{'coverage':'runtime','action_id':'observe'}])
+            item.update(coverage=['runtime'],coverage_refs=[{'coverage':'runtime','action_id':'observe'}],
+                        actions=[{'id':'observe','method':'manual_observation',
+                                  'instruction':'运行交付校验工具并读取文件清单',
+                                  'expected':'校验工具启动成功且清单列明全部交付文件'}])
             add_log_acceptance(item)
         elif kind=='design':
             item.update(directory='release',implementation_files=[guide,program],behavior_scenarios=[
@@ -5554,11 +5743,13 @@ def prepare_required_delivery(client, version, prefix='required'):
 
     client.app.state.stage_workflows.executor = execute
     for name in ('init','requirements','alternatives','cases','design','development'):
-        run = ok(action(client,owner,run,prefix+'-execute-'+name,'execute',{'user_input':INPUT} if name=='requirements' else {}))
+        run = ok(action(client,owner,run,prefix+'-execute-'+name,'execute',{'user_input':source} if name=='requirements' else {}))
         run = ok(action(client,owner,run,prefix+'-approve-'+name,'approve'))
+    if stop_before_observations:
+        return owner, run, execute
     testing = {**owner,'conversation_id':run['stages'][-2]['stage_session_id']}
     run = ok(action(client,testing,run,prefix+'-register-observation','record_manual_check',{
-        'case_id':'TC-1','action_id':'observe','status':'passed','environment':'受控窗口','observation':'程序正常启动',
+        'case_id':'TC-1','action_id':'observe','status':'passed','environment':'受控程序','observation':'校验工具启动成功且清单列明全部交付文件',
     }))
     run = ok(action(client,testing,run,prefix+'-register-log','record_manual_check',{
         'case_id':'TC-1','action_id':'boot-log','status':'passed',
@@ -6119,6 +6310,11 @@ def test_hardware_readback_is_current_in_testing_rework_and_delivery(client, tmp
         if kind=='requirements':
             row.update(title='读取指定控制器',surfaces=['hardware'],acceptance=['设备回读 17.25'])
             artifact['items'][1].update(title='采集程序启动',acceptance=['出现就绪画面'])
+        elif kind=='alternatives':
+            artifact['items'][-1]['criterion_refs'] = [
+                {'requirement_id':'OR-1','criterion':1,'approach':'向指定控制器读取设备数值'},
+                {'requirement_id':'OR-2','criterion':1,'approach':'启动采集并等待就绪画面'},
+            ]
         elif kind=='cases':
             instrument = dict(action_plan)
             if ctx['operation_id']=='claim-ack-as-device':
@@ -6224,7 +6420,7 @@ def test_approved_design_requires_every_current_implementation_file(client):
     from packages.dynamic_workflow import stage_workspace as files
     from packages.dynamic_workflow.stage_assertions import count_complete_design_items
     from packages.dynamic_workflow.stage_contracts import CONTRACT_VERSION
-    from test_engineering_stage_contracts import APPROVED, INPUT, add_log_acceptance, scenario
+    from test_engineering_stage_contracts import APPROVED, add_log_acceptance, scenario
 
     owner = scope(client,'Coverage of required files')
     run = start(client,owner,'default')
@@ -6239,7 +6435,13 @@ def test_approved_design_requires_every_current_implementation_file(client):
         artifact = deepcopy(APPROVED[kind])
         item = artifact['items'][0]
         if kind=='requirements':
-            item['surfaces'] = []
+            item.update(surfaces=[],description='核对控制程序启动',acceptance=['启动后进入就绪状态'])
+            artifact['items'][1].update(description='记录本次启动时间',acceptance=['日志包含本次启动时间'])
+        elif kind=='alternatives':
+            artifact['items'][-1]['criterion_refs'] = [
+                {'requirement_id':'OR-1','criterion':1,'approach':'从控制器入口读取就绪信号'},
+                {'requirement_id':'OR-2','criterion':1,'approach':'在启动路径追加本次时间'},
+            ]
         elif kind=='cases':
             item.update(actions=[{'id':'startup','method':'manual_observation',
                                   'instruction':'启动并复位程序','expected':'进入就绪'}],
@@ -6285,7 +6487,7 @@ def test_approved_design_requires_every_current_implementation_file(client):
             run = ok(action(client,owner,run,'omit-files','execute'))
             assert any('必须列明' in issue for issue in run['stages'][4]['approval_issues'])
             assert action(client,owner,run,'reject-omitted-list','approve').status_code==409
-        user_input = {'user_input':INPUT} if kind=='requirements' else {}
+        user_input = {'user_input':{'ur':'核对控制程序启动\n记录本次启动时间'}} if kind=='requirements' else {}
         run = ok(action(client,owner,run,'run-'+kind,'execute',user_input))
         run = ok(action(client,owner,run,'approve-'+kind,'approve'))
     run = ok(action(client,owner,run,'submit-partial','execute'))
@@ -6454,17 +6656,23 @@ def test_coverage_rejects_unconfirmed_results_and_ambiguous_links():
     plan = stage('C',case,[requirements,duplicate])
     test = stage('T',result,[plan],status='review')
     run = {'revision':1,'definition':{'nodes':nodes},'stages':[requirements,duplicate,plan,test]}
-    def coverage():
-        return requirement_coverage(run,requirements,'ur','UR-001',historical=False,
-                                    digest=digest,evidence_issues=StageRuns._evidence_issues)
-    def first_summary():
+    def coverage(*, hidden=(), historical=False):
+        return requirement_coverage(run,requirements,'ur','UR-001',historical=historical,
+                                    digest=digest,evidence_issues=StageRuns._evidence_issues,
+                                    visible=lambda session: session not in hidden)
+    def summary_row():
         overview = coverage_overview(run,archives=[],digest=digest,
                                      evidence_issues=StageRuns._evidence_issues,visible=lambda _: True)
-        return next(item['states'] for item in overview['rows'] if item['node_id']=='R')
+        return next(item for item in overview['rows'] if item['node_id']=='R')
+    def first_summary():
+        return summary_row()['states']
     def proof():
         return coverage()['requirements'][0]['criteria'][0]['actions'][0]['results'][0]
     assert coverage()['requirements'][0]['cases'][0]['results'][0]['status']=='unverified'
     assert proof()['proof']=='missing' and 'receipt_id' not in proof()
+    assert coverage()['requirements'][0]['criteria'][0]['recovery_stages']==[
+        {'phase':'testing','node_id':'T','stage_name':'审核 T','status':'review','stage_session_id':'session-T',
+         'operation_id':'op-T','approval_sha256':None}]
     test['verified_evidence'].append({'id':'check-1','kind':'check','case_id':'TC-1','action_id':'content',
                                      'action_sha256':action_digest(check),'status':'passed','exit_code':0})
     assert coverage()['requirements'][0]['cases'][0]['results'][0]['status']=='passed'
@@ -6474,12 +6682,55 @@ def test_coverage_rejects_unconfirmed_results_and_ambiguous_links():
     test.pop('test_input_issues')
     test['verified_evidence'].append({**test['verified_evidence'][0],'id':'new-failure','status':'failed','exit_code':1})
     assert proof()['proof']=='failed' and proof()['receipt_id']=='new-failure'
+    assert summary_row()['criterion_gaps']==[{'index':1,'testing':'failed'}]
     test['verified_evidence'][-1].update(id='new-pass',status='passed',exit_code=0)
     assert proof()['proof']=='unconfirmed' and proof()['receipt_id']=='new-pass'
     test['verified_evidence'].pop()
     assert first_summary()['testing']=='review'
     test.update(status='approved',approval_sha256='approved')
     assert first_summary()['testing']=='covered'
+    assert 'recovery_stages' not in coverage()['requirements'][0]['criteria'][0]
+
+    req['acceptance'].append('重新打开后保留上次位置')
+    case['acceptance_refs'] = [{'criterion':1,'action_id':'content','requirement_id':'OR-1'}]
+    plan['log'][0]['inputs']['R'] = digest(requirements['artifact'])
+    test['log'][0]['inputs']['C'] = digest(plan['artifact'])
+    assert not coverage()['requirements'][0]['criteria'][1]['actions']
+    offered = coverage()
+    assert offered['revision']==1
+    assert offered['requirements'][0]['criteria'][1]['recovery_stages']==[
+        {'phase':'cases','node_id':'C','stage_name':'审核 C','status':'approved','stage_session_id':'session-C',
+         'operation_id':'op-C','approval_sha256':'approved'}]
+    assert 'revision' not in coverage(hidden=('session-C',))
+    assert 'revision' not in coverage(historical=True)
+    partial = summary_row()
+    assert partial['states']['cases']=='missing' and partial['states']['testing']=='missing', partial
+    assert partial['criterion_gaps']==[{'index':2,'cases':'missing','testing':'missing'}]
+
+    second = {**check,'id':'reopen','path':'src/reopened.txt'}
+    case['actions'].append(second)
+    case['acceptance_refs'].append({'criterion':2,'action_id':'reopen','requirement_id':'OR-1'})
+    test['log'][0]['inputs']['C'] = digest(plan['artifact'])
+    planned = summary_row()
+    assert planned['states']['cases']=='covered'
+    assert planned['criterion_gaps']==[{'index':2,'testing':'missing'}]
+    assert [target['node_id'] for target in coverage()['requirements'][0]['criteria'][1]['recovery_stages']]==['T']
+    assert 'revision' not in coverage(hidden=('session-T',))
+    test['verified_evidence'].append({'id':'check-2','kind':'check','case_id':'TC-1','action_id':'reopen',
+                                     'action_sha256':action_digest(second),'status':'passed','exit_code':0})
+    result['evidence_refs'].append('check-2')
+    assert not summary_row().get('criterion_gaps')
+    assert first_summary()['testing']=='covered'
+    assert 'revision' not in coverage()
+
+    result['evidence_refs'].pop()
+    test['verified_evidence'].pop()
+    case['actions'].pop()
+    req['acceptance'].pop()
+    case.pop('acceptance_refs')
+    plan['log'][0]['inputs']['R'] = digest(requirements['artifact'])
+    test['log'][0]['inputs']['C'] = digest(plan['artifact'])
+    assert not summary_row().get('criterion_gaps')
     nodes.append({**node('T2',['C']),'kind':'testing'})
     run['stages'].append({'node_id':'T2','stage_session_id':None,'status':'pending','log':[]})
     assert first_summary()['testing']=='missing'
@@ -6488,6 +6739,7 @@ def test_coverage_rejects_unconfirmed_results_and_ambiguous_links():
     nodes[2]['inputs'].append('R2')
     ambiguous = coverage()
     assert ambiguous['ambiguous'] and ambiguous['requirements'][0]['cases']==[]
+    assert 'revision' not in ambiguous
     assert first_summary()['trace']=='unverified'
 
 

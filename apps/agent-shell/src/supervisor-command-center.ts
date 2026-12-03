@@ -1,5 +1,5 @@
 import type {SupervisorSnapshot,SupervisorTask,SupervisorTaskKey} from './global-supervisor';
-import {centerText,type SupervisorCenterLocale} from './supervisor-command-center-copy.ts';
+import {centerText,stationObservationCopy,stationTaskCopy,type SupervisorCenterLocale} from './supervisor-command-center-copy.ts';
 
 export type CenterReadStatus='INITIAL'|'READY'|'OBSERVATION_UNAVAILABLE'|'NOT_READY';
 export interface CenterItem {id:string;task?:SupervisorTask;tone:'error'|'attention'|'running'|'quiet';priority:number;label:string;status:string}
@@ -7,15 +7,18 @@ export interface CenterProjection {items:CenterItem[];tasks:CenterItem[];counts:
 export interface CenterStatusAnswer {kind:'LOCAL_STATUS';text:string;tasks:SupervisorTask[];observedAt:string|null;cached:boolean}
 export const supervisorTaskIdentity=(key:SupervisorTaskKey)=>JSON.stringify([key.kind,key.project_id??null,key.object_id,key.operation_id??null,key.generation]);
 function taskItem(task:SupervisorTask,locale:SupervisorCenterLocale,now:number):CenterItem{
-  const stale=task.observation_status==='STALE'||task.observation_status==='CURRENT'&&now>Date.parse(task.observed_at)+task.fresh_for_seconds*1000;
+  const station=stationTaskCopy(task,locale);
+  const stale=task.observation_status==='STALE'||!station?.terminal&&task.observation_status==='CURRENT'&&now>Date.parse(task.observed_at)+task.fresh_for_seconds*1000;
   const uncertain=stale||task.observation_status==='NEEDS_CHECK_AFTER_RESTART';
   const failed=task.classification==='EXECUTION_ERROR'||task.classification==='TIMED_OUT'||task.validation_status==='FAILED';
   const attention=uncertain||failed||task.classification==='WAITING_USER'||task.classification==='NEEDS_CHECK';
   const running=!attention&&['RUNNING','CANCEL_REQUESTED'].includes(task.classification);
-  const status=centerText(locale,task.classification==='WAITING_USER'&&task.wait_reason==='PERMISSION'?'PERMISSION':task.classification)+
-    (task.observation_status==='NEEDS_CHECK_AFTER_RESTART'?' · '+centerText(locale,'restart'):stale?' · '+centerText(locale,'stale'):'')+
+  const observation=task.observation_status==='CURRENT'&&stale?'STALE':task.observation_status;
+  const status=(station?.status?stationObservationCopy(station.status,observation,locale).primary:
+    centerText(locale,task.classification==='WAITING_USER'&&task.wait_reason==='PERMISSION'?'PERMISSION':task.classification)+
+    (observation==='NEEDS_CHECK_AFTER_RESTART'?' · '+centerText(locale,'restart'):stale?' · '+centerText(locale,'stale'):''))+
     (task.validation_status==='FAILED'?' · '+centerText(locale,'validation'):'');
-  return {id:supervisorTaskIdentity(task.key),task,label:task.label,status,tone:failed?'error':attention?'attention':running?'running':'quiet',
+  return {id:supervisorTaskIdentity(task.key),task,label:station?.label??task.label,status,tone:failed?'error':attention?'attention':running?'running':'quiet',
     priority:failed?0:uncertain||task.classification==='NEEDS_CHECK'?1:attention?2:running?3:4};
 }
 export function projectSupervisorCenter(snapshot:SupervisorSnapshot|undefined,locale:SupervisorCenterLocale,readStatus:CenterReadStatus='READY',now=Date.now()):CenterProjection{
@@ -34,12 +37,23 @@ export function projectSupervisorCenter(snapshot:SupervisorSnapshot|undefined,lo
   if(!items.length)items.push({id:'observer:empty',label:centerText(locale,'noTasks'),status:'',tone:'quiet',priority:4});
   return {items,tasks,counts,observedAt:snapshot.observer.last_success_at,cached};
 }
-export function summarizeSupervisorCenter(projection:CenterProjection,locale:SupervisorCenterLocale):{label:string;status:string;tone:CenterItem['tone']}{
+export function summarizeSupervisorCenter(projection:CenterProjection,locale:SupervisorCenterLocale):{
+  label:string;status:string;tone:CenterItem['tone'];mixed?:'dispatch'|'reconnect'|'running';
+}{
   const {running,attention}=projection.counts;
-  const counts=[running?centerText(locale,'filtered',{count:running,status:centerText(locale,'running')}):'',attention?centerText(locale,'filtered',{count:attention,status:centerText(locale,'attention')}):''].filter(Boolean).join(' · ');
+  const active=projection.tasks.filter(item=>item.tone==='running');
+  const allStations=(status:string)=>running>0&&active.every(item=>item.task?.key.kind==='station_worker'&&item.task.source_status===status);
+  const activeState=allStations('STATION_WAITING_FOR_DISPATCH')?'dispatch':allStations('STATION_RECONNECTING')?'reconnect':'running';
+  const runningText=activeState==='dispatch'?centerText(locale,'stationsWaiting',{count:running}):
+    activeState==='reconnect'?centerText(locale,'stationsReconnecting',{count:running}):
+    running?centerText(locale,'filtered',{count:running,status:centerText(locale,'running')}):'';
+  const attentionText=attention?centerText(locale,'filtered',{count:attention,status:centerText(locale,'attention')}):'';
+  const counts=[attentionText,runningText].filter(Boolean).join(' · ');
   const notice=projection.items.find(item=>!item.task&&item.id!=='observer:empty');
   const tone=projection.tasks.some(item=>item.tone==='error')?'error':attention||notice?.tone==='attention'?'attention':running?'running':notice?.tone??'quiet';
-  return {label:notice?.label??(counts||centerText(locale,'noTasks')),status:notice?[projection.cached?centerText(locale,'last'):'',counts].filter(Boolean).join(' · '):projection.cached?centerText(locale,'last'):'',tone};
+  const mixed=running>0&&attention>0&&!notice&&!projection.cached;
+  return {label:notice?.label??(counts||centerText(locale,'noTasks')),status:notice?[projection.cached?centerText(locale,'last'):'',counts].filter(Boolean).join(' · '):projection.cached?centerText(locale,'last'):'',tone,
+    ...(mixed?{mixed:activeState}:{})};
 }
 export function answerSupervisorStatusQuery(text:string,projection:CenterProjection,locale:SupervisorCenterLocale):CenterStatusAnswer|undefined{
   const query=text.trim().replace(/[?？!！。]+$/u,'').toLocaleLowerCase();

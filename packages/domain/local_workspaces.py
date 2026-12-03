@@ -8,7 +8,6 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import base64
 import difflib
-import hashlib
 import json
 from functools import lru_cache
 import ntpath
@@ -20,6 +19,7 @@ import uuid
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from packages.domain.canonical_json import canonical, digest, sha
 from packages.domain.paths import resolve_data_path
 from packages.domain.store import Conflict, InvalidInput, NotFound
 from packages.domain.context_read_budget import source_bytes, current_context_read_budget
@@ -33,18 +33,6 @@ PRIVATE = {".git", ".eeas-sdk-state", ".eeas-runtime"}
 def _windows_handles():
     from packages.adapters.windows_workspace_handles import WindowsWorkspaceHandles
     return WindowsWorkspaceHandles()
-
-
-def canonical(value):
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-
-
-def sha(raw):
-    return hashlib.sha256(raw).hexdigest()
-
-
-def digest(value):
-    return sha(canonical(value).encode("utf-8"))
 
 
 def now():

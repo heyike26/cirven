@@ -17,6 +17,16 @@ For local maintenance, double-click MAINTAIN_CIRVEN.cmd in the package root, the
 
 Maintenance enables actions that fit the installation's current state. After a successful backup or restore, choose Open app to continue directly.
 
+## Verify a received workflow delivery
+
+Get the delivery receipt JSON separately from the sender. Open PowerShell in this package's root and run the bundled verifier.
+
+```powershell
+.\runtime\python\python.exe -I -S -B .\scripts\verify_workflow_delivery.py "delivery.zip" --receipt "approved.json"
+```
+
+The result counts the verified payload files and declared nested files. Add `--archive-sha256 DIGEST` if the sender also provided a trusted digest of the original ZIP.
+
 ## Connect an intranet model
 
 Open the model selector in the composer, then choose Configure connection. Enter a unique connection ID, the actual service URL, exact model ID, and either the issued API key or an explicit no-key choice. Save and select the connection. See INTRANET_SETUP.en.md for advanced authentication, CA, proxy, and MCP setup.

@@ -303,6 +303,14 @@ class ApplicationTaskCollector:
         ordinary_candidates, covered_originals = {}, {}
         self.coverage = {"adapters": {}, "model_calls": 0, "automatic_retry": False,
                          "legacy_mock_worker_included": False}
+        stations = getattr(state, "workflow_station_workers", None)
+        if stations is not None:
+            observations, truncated = stations.supervisor_observations(self.limit)
+            for row in observations:
+                collected.append(self._observation("station_worker", row["object_id"], row["status"], row,
+                    operation_id=row["operation_id"], generation=row["generation"], label=row["label"],
+                    error_code=row["error"], display_context={"task_created_at": row["started_at"]}))
+            self.coverage["adapters"]["station_workers"] = {"limit": self.limit, "truncated": truncated}
         sessions = getattr(state, "agent_sessions", None)
         if sessions is not None:
             count = 0
@@ -630,6 +638,8 @@ def register_supervisor_routes(app, data_dir):
                 if isinstance(candidate, dict):
                     detail["answer_text"] = candidate.get("text") or candidate.get("summary") or ""
                 detail["text_coverage"] = "RECORDED_EXECUTION_RESULT_NOT_SEMANTIC_ACCEPTANCE"
+            elif kind == "station_worker":
+                detail["text_coverage"] = "LOCAL_STATION_LIFECYCLE_ONLY"
             else:
                 raise HTTPException(422, "此类任务暂未接入详情。")
             detail["text_truncated"] = False

@@ -24,11 +24,21 @@ export default function WorkflowImprovement(p:{run:StageRun;stage:RunStage;catal
  const [capability,setCapability]=createSignal(''),[mode,setMode]=createSignal<ImprovementRequest['mode']>(p.run.definition.id==='default'?'copy':'update');
  const [name,setName]=createSignal(p.run.definition.name+t(' · 改进版',' · improved'));
  let reader:AbortController|undefined,disposed=false;
+ let historySection:HTMLDetailsElement|undefined,errorDetail:HTMLParagraphElement|undefined;
  onCleanup(()=>{disposed=true;reader?.abort();});
  const source=()=>sourceItems().find(item=>item.key===sourceKey())??sourceItems()[0];
  const target=()=>p.run.definition.nodes.find(node=>node.id===targetId());
  const approved=()=>p.stage.status==='approved'?p.stage.approval_sha256:undefined;
  const canSave=()=>!!approved()&&!p.readOnly&&!p.requiresRecheck;
+ const receipt=()=>result()??history()[0];
+ const feedback=()=>saving()?'saving':error()?'error':receipt()?'saved':'idle';
+ const feedbackLabel=()=>{
+  const saved=receipt();
+  if(saving())return t('正在保存…','Saving…');
+  if(error())return t('需要核对','Needs review');
+  if(saved)return t('已保存','Saved')+' · v'+saved.definition.revision;
+  return canSave()?t('仅用于后续运行','Applies to future runs'):'';
+ };
  const sourceItems=createMemo(()=>sourceFields.flatMap(field=>(Array.isArray(p.stage.artifact?.[field])?p.stage.artifact[field] as string[]:[]).map((text,index)=>({
   field,index,text,key:field+':'+index,label:(field==='lessons'?t('经验','Lesson'):t('建议','Suggestion'))+' '+(index+1),
  }))));
@@ -103,6 +113,7 @@ export default function WorkflowImprovement(p:{run:StageRun;stage:RunStage;catal
    catch{setError(t('本机未能保存此次改进请求，请保留此页。','Could not retain this improvement request. Keep this page open.'));return;}
    setPending(value);
   }
+  reader?.abort();
   setSaving(true);setError('');
   const sourceRun=p.run,sourceStage=p.stage;
   try{
@@ -123,6 +134,18 @@ export default function WorkflowImprovement(p:{run:StageRun;stage:RunStage;catal
  }
  function receiptLine(item:ImprovementReceipt){
   return item.definition.name+' · v'+item.definition.revision+' · '+item.target_name+' · '+changeName(item.change)+' '+item.capability_id;
+ }
+ function revealFeedback(){
+  const saved=receipt();
+  let target:HTMLElement|null|undefined;
+  if(error())target=errorDetail;
+  else if(historySection&&saved){
+   historySection.open=true;
+   target=historySection.querySelector<HTMLElement>(
+    `[data-improvement-operation="${CSS.escape(saved.operation_id)}"]`);
+  }
+  target?.scrollIntoView({block:'nearest'});
+  target?.focus({preventScroll:true});
  }
  return <>
   <div class="wf-actions"><button type="button" class="wf-link" aria-haspopup="dialog" onClick={event=>{
@@ -160,24 +183,30 @@ export default function WorkflowImprovement(p:{run:StageRun;stage:RunStage;catal
        <Show when={mode()==='copy'}><label>{t('工作流副本名称','Workflow copy name')}<input required maxlength="100" value={name()} onInput={e=>setName(e.currentTarget.value)}/></label></Show>
        <Show when={option()||pending()}><p class="wf-improvement-diff">
         <strong>{target()?.name} · {changeName(change())} {categoryName(category())} {capability()}</strong>
-        <small>{t('应用于后续运行。已启动的流程保留原定义。','Applies to future runs. Started runs keep their original definition.')}</small>
        </p></Show>
       </Show>
      </fieldset>
-     <Show when={error()}><p class="wf-error" role="alert">{error()}</p></Show>
-     <Show when={result()}>{item=><p class="wf-improvement-receipt" role="status">{t('已保存','Saved')} {receiptLine(item())}</p>}</Show>
-     <Show when={history().length}><details class="wf-improvement-history">
+     <Show when={error()}><p ref={errorDetail} class="wf-error" role="alert" tabindex="-1">{error()}</p></Show>
+     <Show when={history().length}><details ref={historySection} class="wf-improvement-history">
       <summary>{t('已保存的改进','Saved improvements')} · {history().length}</summary>
-      <ul><For each={history()}>{item=><li><span>{receiptLine(item)}</span>
+      <ul><For each={history()}>{item=><li><span tabindex="-1" data-improvement-operation={item.operation_id}>{receiptLine(item)}</span>
        <button class="wf-link" type="button" onClick={()=>{close();p.onOpenDefinition(item.definition.id);}}>{t('在流程库中查看','View in workflow library')}</button>
       </li>}</For></ul></details></Show>
     </div>
-    <Show when={canSave()}><div class="wf-improvement-actions">
-     <button type="button" disabled={!!pending()||saving()} onClick={()=>{close();p.onManage();}}>{t('管理已注册能力','Manage registered capabilities')}</button>
-     <button type="submit" class="wf-primary" aria-disabled={saving()||!pending()&&!prepare()}>
-      {saving()?t('正在保存…','Saving…'):pending()?t('核对或重试原保存','Check or retry original save'):t('保存改进','Save improvement')}
-     </button>
-    </div></Show>
+    <Show when={approved()}><footer class="wf-improvement-footer">
+     <div class="wf-improvement-feedback">
+      <p class="wf-improvement-status" role="status" data-state={feedback()}>{feedbackLabel()}</p>
+      <Show when={!saving()&&(error()||receipt())}><button type="button" class="wf-link" onClick={revealFeedback}>
+       {error()?t('查看原因','View issue'):t('查看回执','View receipt')}
+      </button></Show>
+     </div>
+     <Show when={canSave()}><div class="wf-improvement-actions">
+      <button type="button" disabled={!!pending()||saving()} onClick={()=>{close();p.onManage();}}>{t('管理已注册能力','Manage capabilities')}</button>
+      <button type="submit" class="wf-primary" aria-disabled={saving()||!pending()&&!prepare()}>
+       {saving()?t('正在保存…','Saving…'):pending()?t('核对或重试','Check or retry'):t('保存改进','Save changes')}
+      </button>
+     </div></Show>
+    </footer></Show>
    </form>
   </WorkflowDialog>
  </>;
