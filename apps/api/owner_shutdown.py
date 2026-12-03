@@ -16,6 +16,14 @@ import uuid
 from packages.domain.paths import resolve_data_path
 from packages.domain.store import Conflict, NotFound
 from packages.domain.tasks import digest, now
+from packages.dynamic_workflow.station_windows_process import StationKernelProcess
+
+_SYNC_PROCESSES = (subprocess.Popen, StationKernelProcess)
+_STARTUP_REQUESTS = re.compile(
+    r"/api/agent-sessions/open|/api/projects/[^/]+/agent-sessions(?:/[^/]+/load|/open)|"
+    r"/api/subscription/login|/api/conversations/[^/]+/messages"
+)
+_WORKFLOW_REQUESTS = re.compile(r"/api/stage-workflows/runs/[^/]+/(?:actions|dialogue)")
 
 
 def _blocked(value):
@@ -123,6 +131,10 @@ class OwnerShutdown:
         selected = getattr(bridge, "selected", bridge)
         runtime = getattr(state, "native_collaboration_runtime", None)
         subscription = getattr(state, "subscription_account", None)
+        stations = getattr(state, "workflow_station_workers", None)
+        listeners = getattr(state, "workflow_bench_listeners", None)
+        clarifications = getattr(state, "workflow_clarification_scheduler", None)
+        dialogue = getattr(state, "workflow_dialogue_runtime", None)
         return [
             ("NATIVE_TASKS", tasks, [tasks, getattr(tasks, "transport", None)]),
             ("AGENT_SESSIONS", sessions, [sessions, getattr(state, 'canonical_conversations', None)]),
@@ -132,6 +144,10 @@ class OwnerShutdown:
             ("NATIVE_REVIEWS", reviews, [reviews, selected]),
             ("DESKTOP_HOST", getattr(state, "desktop_host", None), []),
             *([("SUBSCRIPTION_ACCOUNT", subscription, [subscription])] if subscription is not None else []),
+            *([("WORKFLOW_STATIONS", stations, [stations])] if stations is not None else []),
+            *([("WORKFLOW_BENCH_LISTENERS", listeners, [listeners])] if listeners is not None else []),
+            *([("WORKFLOW_CLARIFICATIONS", clarifications, [clarifications])] if clarifications is not None else []),
+            ("WORKFLOW_DIALOGUE", dialogue, [dialogue]),
             ("RUNTIME_SDK", runtime, [runtime, getattr(runtime, "cua", None)]),
         ]
 
@@ -141,7 +157,7 @@ class OwnerShutdown:
             if resource is None:
                 return
             for process in getattr(resource, "owned_processes", ()):
-                if isinstance(process, (subprocess.Popen, asyncio.subprocess.Process)):
+                if isinstance(process, (*_SYNC_PROCESSES, asyncio.subprocess.Process)):
                     processes[id(process)] = process
             for thread in getattr(resource, "owned_threads", ()):
                 if isinstance(thread, threading.Thread):
@@ -189,15 +205,11 @@ class OwnerShutdown:
                 retain(resource)
         return active_count
 
-    async def _wait_requests(self, *, startups_only=False, timeout=1):
-        rows = list(self._requests.values())
-        if startups_only:
-            rows = [(path, event) for path, event in rows if re.fullmatch(
-                r"/api/agent-sessions/open|/api/projects/[^/]+/agent-sessions(?:/[^/]+/load|/open)|"
-                r"/api/subscription/login|/api/conversations/[^/]+/messages", path)]
-        if not rows:
+    async def _wait_requests(self, *, paths=None, timeout=1):
+        events = [event for path, event in self._requests.values() if paths is None or paths.fullmatch(path)]
+        if not events:
             return 0
-        waiters = [asyncio.create_task(event.wait()) for _path, event in rows]
+        waiters = [asyncio.create_task(event.wait()) for event in events]
         _done, pending = await asyncio.wait(waiters, timeout=timeout)
         for task in pending:
             task.cancel()
@@ -250,7 +262,7 @@ class OwnerShutdown:
         for process in processes.values():
             try:
                 stopped = (process.returncode is not None if isinstance(process, asyncio.subprocess.Process)
-                           else process.poll() is not None if isinstance(process, subprocess.Popen) else False)
+                           else isinstance(process, _SYNC_PROCESSES) and process.poll() is not None)
             except Exception:
                 stopped = False
             pending_processes += not stopped
@@ -279,6 +291,8 @@ class OwnerShutdown:
             task.exception()
 
     async def _run(self):
+        clock = asyncio.get_running_loop().time
+        workflow_deadline = clock() + self.timeout
         specs = self._specs()
         evidence = [({}, {}, {}, {}) for _spec in specs]
         for (_kind, _service, nodes), (contexts, processes, tasks, threads) in zip(specs, evidence):
@@ -290,6 +304,8 @@ class OwnerShutdown:
                 service.closed = True
             if service is not None and kind == "NATIVE_REVIEWS":
                 service.closing = True
+            if service is not None and kind == "WORKFLOW_DIALOGUE":
+                service.seal()
         receipt = {"status": "CLOSING", "shutdown_ref": self.shutdown_ref, "started_at": now(),
                    "outcomes": [], "automatic_retry": False, "process_evidence": "CURRENT_OWNED_HANDLES_ONLY",
                    "admitted_request_count": self._admitted_at_seal}
@@ -300,8 +316,11 @@ class OwnerShutdown:
             persistence_failed = True
         # Revoke input before waiting for an already-admitted readonly startup.
         receipt["outcomes"].append(await self._close_one(specs[0], evidence[0]))
-        starts_pending = await self._wait_requests(startups_only=True, timeout=self.timeout)
+        starts_pending = await self._wait_requests(paths=_STARTUP_REQUESTS, timeout=self.timeout)
         for spec, captured in zip(specs[1:], evidence[1:]):
+            if spec[0] == "WORKFLOW_DIALOGUE":
+                # Give admitted work its remaining budget before retiring the private kernel.
+                await self._wait_requests(paths=_WORKFLOW_REQUESTS, timeout=max(0, workflow_deadline - clock()))
             receipt["outcomes"].append(await self._close_one(spec, captured))
         mutations_pending = await self._wait_requests(timeout=1)
         receipt["pending_request_count"] = mutations_pending

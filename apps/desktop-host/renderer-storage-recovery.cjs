@@ -66,9 +66,25 @@ function selectSource(found,currentOrigin){
 }
 async function recoverRendererStorage({dataDir,origin,BrowserWindow,ses,signal}){
   const proofFile=path.join(dataDir,'restore-provenance.json');if(!fs.existsSync(proofFile))return {status:'NOT_A_RESTORED_INSTALLATION'};
-  const proof=readJSON(proofFile);requireValue(proof.schema_version==='eeas.restore-provenance.v1'&&path.resolve(proof.target_data_dir)===path.resolve(dataDir)&&/^[a-f0-9]{64}$/.test(proof.snapshot_sha256)&&/^[a-f0-9]{32}$/.test(proof.snapshot_id)&&validOrigin(origin));
+  const proof=readJSON(proofFile);
+  requireValue(proof&&proof.schema_version==='eeas.restore-provenance.v1'&&
+    typeof proof.snapshot_sha256==='string'&&/^[a-f0-9]{64}$/.test(proof.snapshot_sha256)&&
+    typeof proof.snapshot_id==='string'&&validOrigin(origin));
+  const localRoot=path.resolve(dataDir);
+  const matchesRoot=value=>typeof value==='string'&&path.isAbsolute(value)&&path.resolve(value)===localRoot;
+  // Portable ZIP restores used a different destination field and exclude Chromium
+  // storage. Accept existing records without rewriting them or borrowing their source paths.
+  const portable=Object.hasOwn(proof,'restored_data_root');
+  if(!portable||Object.hasOwn(proof,'target_data_dir'))requireValue(matchesRoot(proof.target_data_dir));
+  if(portable){
+    requireValue(proof.immutable_records_rewritten===false&&matchesRoot(proof.restored_data_root)&&
+      /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(proof.snapshot_id)&&
+      proof.renderer_source_origin==null&&proof.renderer_local_storage_in_snapshot!==true);
+    return {status:'NO_RENDERER_STORAGE',keys:0};
+  }
+  requireValue(/^[a-f0-9]{32}$/.test(proof.snapshot_id));
   const journal=path.join(dataDir,'renderer-storage-restorations'),receiptFile=path.join(journal,proof.snapshot_id+'.json');noLinks(journal);
-  if(fs.existsSync(receiptFile)){const receipt=readJSON(receiptFile,MAX_BYTES*2);requireValue(receipt.schema==='cirven.renderer-storage-restoration.v1'&&receipt.snapshot_sha256===proof.snapshot_sha256&&receipt.target_data_dir===path.resolve(dataDir)&&receipt.target_origin===origin&&receipt.status==='COMPLETE'&&Array.isArray(receipt.keys)&&receipt.keys.length<=3000);return {status:'ALREADY_RESTORED',keys:receipt.keys.length};}
+  if(fs.existsSync(receiptFile)){const receipt=readJSON(receiptFile,MAX_BYTES*2);requireValue(receipt.schema==='cirven.renderer-storage-restoration.v1'&&receipt.snapshot_sha256===proof.snapshot_sha256&&receipt.target_data_dir===localRoot&&receipt.target_origin===origin&&receipt.status==='COMPLETE'&&Array.isArray(receipt.keys)&&receipt.keys.length<=3000);return {status:'ALREADY_RESTORED',keys:receipt.keys.length};}
   const origins=candidates(dataDir,proof);let window,cancelled=false;const schemes=[];
   const check=()=>{requireValue(!cancelled&&!signal?.aborted);};
   const stop=()=>{cancelled=true;if(window&&!window.isDestroyed())window.destroy();};
@@ -91,7 +107,7 @@ async function recoverRendererStorage({dataDir,origin,BrowserWindow,ses,signal})
     // Publish only after readback; partial prior writes may be completed only
     // if still identical. A conflicting destination is never overwritten.
     noLinks(journal);fs.mkdirSync(journal,{recursive:true,mode:0o700});
-    const receipt={schema:'cirven.renderer-storage-restoration.v1',status:'COMPLETE',snapshot_sha256:proof.snapshot_sha256,target_data_dir:path.resolve(dataDir),source_origin:selected?.origin??null,target_origin:origin,keys:rows.map(([key,value])=>({key,sha256:sha(value)})),model_calls:0,source_storage_changed:false};
+    const receipt={schema:'cirven.renderer-storage-restoration.v1',status:'COMPLETE',snapshot_sha256:proof.snapshot_sha256,target_data_dir:localRoot,source_origin:selected?.origin??null,target_origin:origin,keys:rows.map(([key,value])=>({key,sha256:sha(value)})),model_calls:0,source_storage_changed:false};
     fs.writeFileSync(receiptFile,JSON.stringify(receipt)+'\n',{flag:'wx',mode:0o600});return {status:'RESTORED',keys:rows.length};
   }finally{
     clearTimeout(timer);signal?.removeEventListener('abort',stop);if(window&&!window.isDestroyed())window.destroy();

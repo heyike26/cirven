@@ -32,7 +32,9 @@ from packages.dynamic_workflow.stage_assertions import (
     device_command_tools, transition_descriptor_ok, transition_phase_order, transition_values,
 )
 from packages.dynamic_workflow.stage_contracts import DEVICE_TRANSITION_CONTRACT_VERSIONS
+from packages.dynamic_workflow.stage_hmi import TOOL as HMI_TOOL, approved_simulation, simulation_observation, simulator_differences
 from packages.dynamic_workflow.stage_runtime_json import numeric_result, results_match
+from packages.dynamic_workflow.stage_ui_audit import APPROVAL_MESSAGE as UI_AUDIT_APPROVAL_MESSAGE, TOOL as UI_AUDIT_TOOL, approved_ui_suite, observed_ui_report
 from packages.dynamic_workflow.stage_workspace import _matching_check_dispatch, _operation_records, _record, _scope, ledger
 
 MAX_RESULT = 2 * 1024 * 1024  # accommodates modest image observations
@@ -213,6 +215,8 @@ def _hardware_observation(plan, fields, has_value, dispatched_at, received_at):
 
 async def _exchange(ctx, server, tool=None, args=None, *, before_dispatch=None):
     config = _current(ctx, server)
+    if tool == HMI_TOOL and config["type"] != "local":
+        raise ValueError("HMI 模拟器须使用已登记的本机连接器")
     _reserve(ctx)
     timeout = config["timeout"] / 1000
     dispatch_denied = None
@@ -283,11 +287,17 @@ async def call_connector(ctx, server: str, tool: str, arguments: dict, case_id: 
         raise ValueError("已审设备命令只允许由状态转换用例执行，不能单独下发")
     arguments_sha256 = hashlib.sha256(_encoded(arguments, MAX_ARGUMENTS)).hexdigest()
     comparison = None if measurement_action else _comparison(ctx, case_id, check_pointer, expected_json)
+    if tool == HMI_TOOL and (ctx.get("kind") != "testing" or comparison is None):
+        raise ValueError("仅测试节点的已审核用例可以运行 HMI 模拟器")
+    if tool == UI_AUDIT_TOOL and (ctx.get("kind") != "testing" or comparison is None):
+        raise ValueError(UI_AUDIT_APPROVAL_MESSAGE)
     rules = connector_measurement_rules(measurement_action) if measurement_action else []
     identity = {"server": server, "tool": tool, "arguments_sha256": arguments_sha256}
     details = dict(identity)
     kind = "connector_call"
     readback_plan = None
+    simulation = None
+    ui_suite = None
     if rules:
         tokens = pointer_tokens(check_pointer)
         readback_plan = measurement_action["hardware_readback"]
@@ -300,6 +310,16 @@ async def call_connector(ctx, server: str, tool: str, arguments: dict, case_id: 
         action = resolve_case_action(ctx, case_id, method="mcp_response", server=server, tool=tool,
                                      arguments=arguments, pointer=check_pointer, expected_json=expected_json,
                                      approved_fields=("hardware_readback",))
+        if tool == HMI_TOOL:
+            simulation = approved_simulation(action)
+            if simulation is None:
+                raise ValueError("此已审动作缺少完整的模拟器验收条件")
+            if "reference_frames" in simulation:
+                details["simulator_reference_frames"] = simulation["reference_frames"]
+        if tool == UI_AUDIT_TOOL:
+            ui_suite = approved_ui_suite(action)
+            if ui_suite is None:
+                raise ValueError(UI_AUDIT_APPROVAL_MESSAGE)
         if "hardware_readback" in action:
             if not readback_descriptor_ok(action) or expected is None:
                 raise ValueError("已审设备回读需要独立的设备编号、采样时间和非空读值")
@@ -326,9 +346,23 @@ async def call_connector(ctx, server: str, tool: str, arguments: dict, case_id: 
     result = await _exchange(ctx, server, tool, arguments, before_dispatch=record_dispatch)
     observed_fields = {"status": "connector_error" if result["is_error"] else "connector_replied"}
     if rules or comparison is not None:
-        found, observed = _lookup(result["structured_content"], tokens)
+        structured = result["structured_content"]
+        frame_samples = None
+        if simulation is None:
+            found, observed = _lookup(structured, tokens)
+        else:
+            if isinstance(structured, dict) and "frame_samples" in structured:
+                structured = dict(structured)
+                frame_samples = structured.pop("frame_samples")
+                result["structured_content"] = structured
+            observed = simulation_observation(simulation, structured)
+            found = observed is not None
         actual = _digest(observed) if found else None
         readback_fields, issue = {}, None
+        if simulation is not None and found:
+            readback_fields["simulator_observation"] = structured
+            if not result["is_error"] and (differences := simulator_differences(simulation, structured, frame_samples)):
+                readback_fields["simulator_frame_differences"] = differences
         if readback_plan is not None:
             readback, issue = _hardware_observation(readback_plan, result["structured_content"],
                 found and observed is not None, dispatch["recorded_at"], result["received_at"])
@@ -337,6 +371,13 @@ async def call_connector(ctx, server: str, tool: str, arguments: dict, case_id: 
                 readback["observed_preview"] = preview if len(preview)<=240 else preview[:239]+"…"
             readback_fields["hardware_readback"] = readback
         matches = found and actual == details["expected_sha256"]
+        if ui_suite is not None:
+            report = observed_ui_report(ui_suite, structured)
+            if report is None:
+                matches = False
+                readback_fields["ui_audit_issue"] = "incomplete_or_unbound"
+            else:
+                readback_fields["ui_audit_report_sha256"] = report
         if rules:
             reading = connector_quantity(observed)
             checks = [numeric_result(rule,reading,found=found) for rule in rules]

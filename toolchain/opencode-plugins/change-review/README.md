@@ -189,9 +189,9 @@ tool to disguise this limitation. Backend grants remain authoritative.
 Use fixed existing Node 22 with temp/cache on D:
 
 ```sh
-EEAS_CHANGE_REVIEW_TEST_ROOT=./tmp/change-review/tmp \
-EEAS_CHANGE_REVIEW_UPSTREAM_ROOT=./tmp/change-review/upstream \
-NODE_COMPILE_CACHE=./tmp/change-review/node-cache \
+EEAS_CHANGE_REVIEW_TEST_ROOT=/mnt/d/qa/change-review/tmp \
+EEAS_CHANGE_REVIEW_UPSTREAM_ROOT=/mnt/d/qa/change-review/upstream \
+NODE_COMPILE_CACHE=/mnt/d/qa/change-review/node-cache \
 node --test toolchain/opencode-plugins/change-review/tests/*.test.mjs
 ```
 

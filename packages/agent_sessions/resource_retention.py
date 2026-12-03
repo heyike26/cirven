@@ -1,8 +1,8 @@
 """Exact native-message attribution for retained original event bytes.
 
-The original event stays authoritative and is always preserved first. These
-bounded SQLite locations carry no text, prompts, credentials or output copies.
-Unresolved attribution is pending, never silently charged to the current head.
+Original events are preserved before attribution. A delayed child event can
+be corroborated by reading the exact parent tool part from the same runtime.
+The bounded SQLite locations carry no text, credentials or output copies.
 """
 from contextlib import contextmanager
 import asyncio,json,re
@@ -112,7 +112,7 @@ def dispatch_scope(owner,manifest,context,operation):
     with task_resource_scope(budget),context_read_scope():yield budget
 
 
-def admit_model_user(owner,db,manifest,body):
+def admit_model_user(owner,db,manifest,body,*,observed_task=None):
     pid,sid=manifest['project_id'],manifest['id'];require_confirmed(owner,db,pid,sid)
     _,reference=owner._manifest(pid,sid)
     budget=current_task_resource_budget()
@@ -120,6 +120,15 @@ def admit_model_user(owner,db,manifest,body):
     row=_row(db,pid,sid,body.generation,body.native_session_id,body.user_message_id)
     if row is None or row['resource_json'] is None:
         child=db.execute('SELECT * FROM original_resource_children WHERE project_id=? AND session_id=? AND generation=? AND native_session_id=?',(pid,sid,body.generation,body.native_session_id)).fetchone()
+        if child is None and observed_task is not None:
+            user, assistant, part = observed_task
+            parent = _row(db, pid, sid, body.generation, body.root_native_session_id, user)
+            if (parent is None or parent['session_sha256'] != reference['sha256'] or parent['role'] != 'user'
+                    or parent['resource_json'] != _resource(budget)):
+                raise Conflict('Exact original parent tool work attribution is unavailable')
+            _child(owner, db, pid, sid, reference, body.generation, body.root_native_session_id, assistant, part, parent['resource_json'])
+            child = db.execute('SELECT * FROM original_resource_children WHERE project_id=? AND session_id=? AND generation=? AND native_session_id=?',
+                               (pid, sid, body.generation, body.native_session_id)).fetchone()
         if child is None or child['session_sha256']!=reference['sha256'] or child['resource_json']!=_resource(budget):raise Conflict('Exact original model user work attribution is unavailable')
         bind_user(owner,db,manifest,body.generation,body.native_session_id,body.user_message_id,budget)
         row=_row(db,pid,sid,body.generation,body.native_session_id,body.user_message_id)
@@ -131,7 +140,8 @@ async def wait_model_user(owner,manifest,context,body,operation,*,timeout_second
 
     A native child can reach its model hook before its parent task metadata
     reaches the durable SSE index. The existing strict admission still runs
-    after this bounded metadata wait.
+    for event attribution. On the first miss, one read can corroborate the
+    running child while the original event is still being indexed.
     """
     if not 0<timeout_seconds<=5:raise ValueError('Original attribution wait exceeds its bound')
     pid,sid=manifest['project_id'],manifest['id'];_,reference=owner._manifest(pid,sid)
@@ -139,6 +149,7 @@ async def wait_model_user(owner,manifest,context,body,operation,*,timeout_second
     if budget is None:raise Conflict('Original model work resource scope is unavailable')
     resource=_resource(budget);changed=context.setdefault('resource_attribution_changed',asyncio.Event())
     loop=asyncio.get_running_loop();deadline=loop.time()+timeout_seconds
+    read_child_task = body.native_session_id != body.root_native_session_id and context.get('client') is not None
     for _ in range(64):
         changed.clear();state=owner._state(pid,sid)
         if (owner.active.get(sid) is not context or context.get('closing')
@@ -156,11 +167,48 @@ async def wait_model_user(owner,manifest,context,body,operation,*,timeout_second
                 if child['session_sha256']!=reference['sha256'] or child['resource_json']!=resource:
                     raise Conflict('Original model child belongs to another work resource allowance')
                 return
+        if read_child_task:
+            read_child_task = False
+            original = owner.operation(pid, sid, operation)
+            observed = await _observe_running_child_task(owner, context, body, original.get('native_message_id'))
+            if observed is not None:
+                return observed
         remaining=deadline-loop.time()
         if remaining<=0:break
         try:await asyncio.wait_for(changed.wait(),timeout=remaining)
         except asyncio.TimeoutError:break
     raise Conflict('Exact original model user work attribution did not arrive within its bound')
+
+
+async def _observe_running_child_task(owner, context, body, user_message_id):
+    root = body.root_native_session_id
+    if not isinstance(user_message_id, str) or not _MESSAGE.fullmatch(user_message_id):
+        return None
+    messages = await owner._http(context, 'GET', f'/session/{root}/message', params={'limit': 8}, timeout=3)
+    if not isinstance(messages, list) or len(messages) > 8:
+        return None
+    matches = []
+    for message in messages:
+        if not isinstance(message, dict) or not isinstance(message.get('info'), dict) or not isinstance(message.get('parts'), list):
+            return None
+        info = message['info']
+        assistant = info.get('id')
+        if (info.get('sessionID') != root or info.get('role') != 'assistant' or info.get('parentID') != user_message_id
+                or not isinstance(assistant, str) or not _MESSAGE.fullmatch(assistant)):
+            continue
+        for part in message['parts']:
+            if (not isinstance(part, dict) or part.get('sessionID') != root or part.get('messageID') != assistant
+                    or part.get('type') != 'tool' or part.get('tool') != 'task'):
+                continue
+            state = part.get('state')
+            if not isinstance(state, dict) or state.get('status') != 'running':
+                continue
+            metadata, task_input = state.get('metadata'), state.get('input')
+            if (isinstance(metadata, dict) and isinstance(task_input, dict)
+                    and metadata.get('parentSessionId') == root and metadata.get('sessionId') == body.native_session_id
+                    and task_input.get('subagent_type') == body.agent):
+                matches.append((user_message_id, assistant, part))
+    return matches[0] if len(matches) == 1 else None
 
 
 def _child(owner,db,pid,sid,reference,generation,parent,mid,part,resource):

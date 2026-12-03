@@ -237,6 +237,7 @@ def create_app(settings: Settings | None = None, shutdown=None) -> FastAPI:
             if settings.worker_enabled:
                 worker.start()
             await app.state.global_supervisor.start()
+            await app.state.workflow_clarification_scheduler.start()
         try:
             yield
         finally:
@@ -313,11 +314,13 @@ def create_app(settings: Settings | None = None, shutdown=None) -> FastAPI:
     register_supervisor_routes(app, settings.data_dir)
     register_conversation_directory(app)
     from apps.api.stage_workflows import register_stage_workflows
-    register_stage_workflows(app)
+    register_stage_workflows(app, hmac.digest(token.encode(), b"cirven-bench-issuer-v1", "sha256"))
     from apps.api.context_graph import register_context_graph
     register_context_graph(app)
     from apps.api.workflow_kernels import register_workflow_kernels
     register_workflow_kernels(app, settings.data_dir)
+    from apps.api.workflow_station import register_workflow_station
+    register_workflow_station(app)
     register_owner_shutdown(app, settings.data_dir)
     app.add_middleware(BodyLimitMiddleware)
 

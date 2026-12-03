@@ -319,7 +319,7 @@ def _matching_check_dispatch(result, body):
             or "connector_dispatch_id" in dispatch):
         return False
     keys = ("case_id", "action_id", "action_sha256", "server", "tool", "arguments_sha256",
-            "method", "pointer", "expected_sha256", "config_ref")
+            "method", "pointer", "expected_sha256", "config_ref", "simulator_reference_frames")
     if any(dispatch.get(key) != result.get(key) for key in keys):
         return False
     from packages.dynamic_workflow.stage_assertions import sample_time
@@ -461,8 +461,8 @@ def testing_progress_records(ctx, cases, receipts):
     return [record for record in records if record.get("kind")!="check" or record["id"] in verified]
 
 
-def file_receipt_origin(data_dir, evidence_id):
-    """Resolve a file's original scope and operation without creating a ledger."""
+def receipt_origin(data_dir, evidence_id):
+    """Resolve a receipt's original scope and operation without creating a ledger."""
     path = home(data_dir) / "artifacts.sqlite3"
     if not path.is_file():
         return None
@@ -472,9 +472,14 @@ def file_receipt_origin(data_dir, evidence_id):
         return None
     source_scope, operation, body = row
     record = json.loads(body)
-    if isinstance(record, dict) and record.get("id") == evidence_id and record.get("kind") == "file":
+    if isinstance(record, dict) and record.get("id") == evidence_id:
         return record, source_scope, operation
     return None
+
+
+def file_receipt_origin(data_dir, evidence_id):
+    origin = receipt_origin(data_dir, evidence_id)
+    return origin if origin and origin[0].get("kind") == "file" else None
 
 
 def development_receipt_origins(data_dir, records):

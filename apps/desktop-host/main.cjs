@@ -102,11 +102,19 @@ function setUILanguage(preference) {
   if(window&&!window.isDestroyed())window.webContents.send('eeas:ui-language-changed',{...uiLanguage});
   return {...uiLanguage};
 }
-function orbFailure(error) {
-  // Retain diagnostics locally; native/IPC implementation text is not product copy.
-  fs.appendFileSync(path.join(dataDir, 'controller-boot.log'), JSON.stringify({ scope: 'ASSISTANT_ORB',
-    status: 'UNAVAILABLE', error_type: error?.name || 'Error' }) + '\n');
+function hostFailure(scope) {
+  return error => {
+    // Capture the owning component without putting request contents or stacks in the log.
+    const name = error?.name;
+    const errorType = typeof name === 'string' && /^[A-Za-z][A-Za-z0-9]{0,79}$/.test(name) ? name : 'Error';
+    const elapsed = startupStartedAt === undefined ? null : Math.max(0, Date.now() - startupStartedAt);
+    fs.appendFileSync(path.join(dataDir, 'controller-boot.log'), JSON.stringify({scope,
+      status:'UNAVAILABLE',error_type:errorType,pid:process.pid,elapsed_ms:elapsed}) + '\n');
+  };
 }
+const orbFailure = hostFailure('ASSISTANT_ORB');
+const ideFailure = hostFailure('IDE_COMPANION');
+const coordinatorFailure = hostFailure('SUPERVISOR_CONVERSATION');
 const orbAction = createAssistantOrbActions({ getCompanion: () => companion, getWindow: () => window,
   getQuickSurface: () => quickSurface, getAnchor: () => assistantOrb?.getAnchor(),
   getTaskActivity:async()=>supervisedSnapshot(taskActivity?(await taskActivity.refresh()).snapshot:await request('/api/supervisor')),
@@ -131,7 +139,7 @@ async function routeOwnedOrbAction(action,anchor){
   return {status:'WORKFLOW_CONVERSATION'};
 }
 
-const watchOrbOutside=createOrbPointerWatch({isClosing:()=>quitting||stopped, onDiagnostic:orbFailure,
+const watchOrbOutside=createOrbPointerWatch({isClosing:()=>quitting||stopped, onDiagnostic:hostFailure('ORB_POINTER_WATCH'),
   openStream:signal=>{
     if(!origin||!cookie||!csrf)throw new Error(tr('controllerNotReady'));
     return fetch(origin+'/api/desktop-host/collaboration/orb-pointer-events',{redirect:'error',signal,
@@ -299,7 +307,7 @@ async function request(endpoint, body, signal) {
 }
 
 async function startIdeCompanion() {
-  if(ideBridge||quitting||stopped)return;
+  if(ideBridge||quitting||stopped||closePreparing)return;
   let candidate;
   try {
   // Only this Main holds bootstrap credentials. The extension receives a
@@ -329,21 +337,22 @@ async function startIdeCompanion() {
         error.public=true;error.code='DESKTOP_UNAVAILABLE';throw error;
       }
       return {status:'OPEN_REQUESTED'};
-    },onError:orbFailure});
+    },onError:ideFailure});
   ideBridge=candidate;
     await candidate.start();
+    if(quitting||stopped||closePreparing){await candidate.close();return;}
     desktopCaptureFeed=new DesktopEditorCaptureFeed({
       openStream:signal=>fetch(origin+'/api/desktop-host/editor-capture-events',{redirect:'error',signal,
         headers:{Cookie:cookie,Origin:origin,'X-EEAS-CSRF':csrf,'X-EEAS-Desktop-Host':desktopToken,Accept:'application/x-ndjson'}}),
       notify:rows=>candidate.notifyEditorCaptures(rows),
-      isClosing:()=>quitting||stopped||closePreparing,onError:orbFailure});
+      isClosing:()=>quitting||stopped||closePreparing,onError:hostFailure('EDITOR_CAPTURE_FEED')});
     await desktopCaptureFeed.start();
     if(quitting||stopped||closePreparing){await candidate.close();return;}
     startupLog('IDE_COMPANION_READY',{protocol:'eeas.ide-companion.v1'});
   }catch(error){
-    await candidate?.close().catch(orbFailure);
+    await candidate?.close().catch(ideFailure);
     startupLog('IDE_COMPANION_UNAVAILABLE',{error_type:error?.name??'Error'});
-    orbFailure(error);
+    ideFailure(error);
   }
 }
 
@@ -838,7 +847,8 @@ else {
     window.maximize();recoverOwnWindow();
     if(state)window.webContents.send('eeas:collaboration-state',ownWindowState(state));
   };
-  app.on('second-instance',(_event,argv)=>{if(!Array.isArray(argv)||!argv.includes('--eeas-background'))return openApplicationWindow().catch(orbFailure);});
+  const windowFailure = hostFailure('DESKTOP_WINDOW');
+  app.on('second-instance',(_event,argv)=>{if(!Array.isArray(argv)||!argv.includes('--eeas-background'))return openApplicationWindow().catch(windowFailure);});
   app.on('activate',recoverOwnWindow);
   startupPromise=app.whenReady().then(async()=>{
     startupAbort=new AbortController();startupStartedAt=Date.now();uiLanguage=languageState();checkStartup();
@@ -851,13 +861,13 @@ else {
       ...(process.platform==='win32'?{titleBarStyle:'hidden',titleBarOverlay:{color:'#f5f6f8',symbolColor:'#303842',height:36}}:{}),
       webPreferences:{preload:path.join(__dirname,'preload.cjs'),
         nodeIntegration:false,contextIsolation:true,sandbox:true,webviewTag:false}});
-    windowCorners=new OwnedWindowCorners({window,screen,rectangular:true,platform:process.platform,systemVersion:process.getSystemVersion?.(),onError:orbFailure,
+    windowCorners=new OwnedWindowCorners({window,screen,rectangular:true,platform:process.platform,systemVersion:process.getSystemVersion?.(),onError:windowFailure,
       isClosing:()=>quitting||closePreparing||stopped});
     // Keep the native Windows resize/caption controls while the product draws
     // its own continuous title band. No default Electron File/Edit menu row.
     window.removeMenu?.();
     backgroundPresence=new BackgroundPresence({Tray,Menu,nativeImage,getWindow:()=>window,getOrb:()=>assistantOrb,locale:uiLanguage.resolved_locale,
-      reveal:owned=>revealOwnWindow(owned,screen),onExit:quitSafely,isClosing:()=>quitting||stopped,onError:orbFailure});
+      reveal:owned=>revealOwnWindow(owned,screen),onExit:quitSafely,isClosing:()=>quitting||stopped,onError:hostFailure('BACKGROUND_PRESENCE')});
     // Position only our normal window in the selected display's existing DIP
     // work area. No desktop reservation or foreign-window geometry is changed.
     const workArea=screen.getDisplayNearestPoint(screen.getCursorScreenPoint()).workArea;
@@ -919,7 +929,7 @@ else {
           return orbAction(mode==='workbench'?'workbench':'show-agent',{...(target?{replyTarget:target}:{}),isCurrent:()=>current()&&epoch===quickSurface.epoch});},
         onOpenArtifact:artifact=>openQuickArtifact({artifact,quickHost,resolveAndOpenDocument,translate:tr}),
         onOpenExternal:target=>shell.openExternal(target),
-        onError:orbFailure,onState:syncQuickIndicator});
+        onError:hostFailure('QUICK_SURFACE'),onState:syncQuickIndicator});
       await startupWait(quickSurface.ready,startupAbort.signal);checkStartup();
       assistantOrb = new AssistantOrb({ BrowserWindow, screen, ipcMain, locale:uiLanguage.resolved_locale, onAction: routeOwnedOrbAction, onError: orbFailure, watchOutside:watchOrbOutside,
         isClosing: () => quitting || stopped });
@@ -960,18 +970,18 @@ else {
     try{supervisorConversation=new SupervisorConversation({dataDir,request,onChange:value=>{
       if(!quitting&&window&&!window.isDestroyed())window.webContents.send('eeas:supervisor-conversation-changed',value);
       publishSupervisorConversation(value);
-    }});coordinatorTaskObserver=new CoordinatorTaskObserver({store:supervisorConversation,onError:orbFailure});publishSupervisorConversation();}catch(error){orbFailure(error);}
+    }});coordinatorTaskObserver=new CoordinatorTaskObserver({store:supervisorConversation,onError:coordinatorFailure});publishSupervisorConversation();}catch(error){coordinatorFailure(error);}
     checkStartup();registerIpc();await startupWait(window.loadURL(origin+'/'),startupAbort.signal);checkStartup();
-    await startIdeCompanion();checkStartup();
+    if(backgroundLaunch){await startIdeCompanion();checkStartup();}
     if(!backgroundLaunch&&backgroundPresence.canAutoReveal())revealOwnWindow(window,screen);
     startupLog('APP_READY',{readiness_wait_ms:Date.now()-controllerSpawnedAt,background:backgroundLaunch});
     if(typeof Notification==='function') {
       taskNotifications=createTaskNotifications({Notification,locale:uiLanguage.resolved_locale,journalPath:path.join(dataDir,'task-notifications.json'),
         isActive:()=>!!window&&!window.isDestroyed()&&window.isFocused(),getVisibleTask:()=>visibleTaskKey,
-        onOpenTask:selection=>openSupervisedTask(selection.key),onError:orbFailure});
+        onOpenTask:selection=>openSupervisedTask(selection.key),onError:hostFailure('TASK_NOTIFICATIONS')});
       taskActivity=new TaskActivityHost({request,watchRequest:(endpoint,signal)=>request(endpoint,undefined,signal),notifications:taskNotifications,isClosing:()=>quitting||stopped,
-        onError:orbFailure,onSnapshot:(value,{initial})=>{
-          try{coordinatorTaskObserver?.observe(value);}catch(error){orbFailure(error);}
+        onError:hostFailure('TASK_ACTIVITY'),onSnapshot:(value,{initial})=>{
+          try{coordinatorTaskObserver?.observe(value);}catch(error){coordinatorFailure(error);}
           const unread=value.alerts.filter(alert=>!alert.acknowledged);
           const errors=unread.filter(alert=>['EXECUTION_ERROR','TIMED_OUT'].includes(alert.category));
           const waiting=unread.filter(alert=>['WAITING_USER','NEEDS_CHECK','OBSERVATION_UNAVAILABLE'].includes(alert.category));
@@ -989,11 +999,13 @@ else {
         }});
       taskActivity.start();
     }
-    void quickHost?.restoreObservations().catch(orbFailure);
+    void quickHost?.restoreObservations().catch(hostFailure('QUICK_OBSERVATION'));
     globalShortcut.register('CommandOrControl+Shift+Space',()=>{
       if(shortcutBusy||quitting)return;shortcutBusy=true;
       void orbAction('ask',{trigger:'CTRL_SHIFT_SPACE'}).catch(orbFailure).finally(()=>{shortcutBusy=false;});
     });
+    // Foreground work is available while the independent IDE bridge starts.
+    if(!backgroundLaunch)await startIdeCompanion();
   }).catch(async error=>{if(!startupCancelled)dialog.showErrorBox(tr('startupFailed'),error.message);await quitSafely();});
   app.on('window-all-closed',()=>app.quit());
   app.on('before-quit',event=>{if(!stopped){event.preventDefault();void quitSafely();}});

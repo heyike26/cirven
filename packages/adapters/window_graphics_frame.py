@@ -24,10 +24,14 @@ from packages.adapters.visible_window_frame import (
     _Win32CaptureApi, MAX_BYTES,
 )
 from packages.adapters.windows_desktop_region import surface_reference, _sha
-from packages.domain.local_workspaces import canonical, sha
+from packages.domain.canonical_json import canonical, sha
 
 SOURCE = 'EEAS_READONLY_EXACT_HWND_V1'
 METHOD = 'WINDOWS_GRAPHICS_CAPTURE_EXACT_HWND'
+WINDOW_FRAME_WAIT_SECONDS = 6
+# The manifested interpreter and helper imports took about 14 seconds in
+# the Windows desktop process. Keep finite overhead separate from WGC wait.
+WINDOW_HELPER_STARTUP_SECONDS = 18
 
 
 def _fail(code):
@@ -36,10 +40,13 @@ def _fail(code):
 
 class WindowCaptureWorker:
     """At most one retained helper, no background activity between captures."""
-    def __init__(self, directory, *, timeout=6, process_factory=None):
+    def __init__(self, directory, *, timeout=WINDOW_FRAME_WAIT_SECONDS, startup_allowance=0, process_factory=None):
         if type(timeout) not in (int, float) or not .05 <= timeout <= 10:
             _fail('BOUNDED_HWND_CAPTURE_TIMEOUT_REQUIRED')
+        if type(startup_allowance) not in (int, float) or not 0 <= startup_allowance <= WINDOW_HELPER_STARTUP_SECONDS:
+            _fail('BOUNDED_HWND_STARTUP_ALLOWANCE_REQUIRED')
         self.directory, self.timeout = Path(directory), timeout
+        self.worker_timeout = timeout + startup_allowance
         self.directory.mkdir(parents=True, exist_ok=True)
         self.factory = subprocess.Popen if process_factory is None else process_factory
         self.lock, self.cleanup_lock = threading.RLock(), threading.Lock()
@@ -101,7 +108,7 @@ class WindowCaptureWorker:
             self.job = job
         try:
             try:
-                code = process.wait(timeout=self.timeout)
+                code = process.wait(timeout=self.worker_timeout)
             except subprocess.TimeoutExpired:
                 _fail('EXACT_HWND_CAPTURE_TIMEOUT')
             if code != 0:
@@ -208,7 +215,8 @@ class WindowGraphicsFrames(ReadonlyWindowFrameLedger):
         super().__init__(data_dir, directory='exact-hwnd-frames')
         self.source, self.clock = window_source, time.time if clock is None else clock
         self.provider_kind = 'ACTUAL_WIN32_WGC_EXACT_HWND' if worker is None else 'INJECTED_TEST_PROVIDER_NOT_WINDOWS_EVIDENCE'
-        self.worker = WindowCaptureWorker(self.data / 'jobs') if worker is None else worker
+        self.worker = (WindowCaptureWorker(self.data / 'jobs', startup_allowance=WINDOW_HELPER_STARTUP_SECONDS)
+                       if worker is None else worker)
 
     @property
     def owned_processes(self):

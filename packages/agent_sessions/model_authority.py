@@ -76,7 +76,7 @@ async def _admit(owner,manifest,expected_context,body,*,http_hop):
         owner.context_authority.check(manifest,current)
         await lineage(owner,manifest,current,body.native_session_id)
         from .resource_retention import wait_model_user
-        await wait_model_user(owner,manifest,current,body,operation)
+        observed_task = await wait_model_user(owner,manifest,current,body,operation)
         owner.context_authority.check(manifest,current)
         await owner.editor_captures.broker.admit(manifest,generation=body.generation,operation_id=operation,kind='MODEL_REQUEST_PLAN')
         _,checked=owner._context(pid,sid,reference,body.generation,intent='EXECUTE')
@@ -93,7 +93,7 @@ async def _admit(owner,manifest,expected_context,body,*,http_hop):
                     or owner.operation(pid,sid,operation)['status'] in TERMINAL):
                 raise Conflict('MODEL_AUTHORITY_ORIGINAL_OPERATION_CHANGED')
             from .resource_retention import admit_model_user
-            admit_model_user(owner,source_boundary,manifest,body)
+            admit_model_user(owner,source_boundary,manifest,body,observed_task=observed_task)
             measured={}
             if manifest.get('provider_auth_mode')=='OAUTH_SUBSCRIPTION':
                 from . import subscription_http_budget as budget

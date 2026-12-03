@@ -1,10 +1,11 @@
+import WorkflowStation from './WorkflowStation';
 import {batch,createEffect,createMemo,createSignal,For,onCleanup,onMount,Show,untrack} from 'solid-js';
 import {ApiError,operationId} from './api';
 import {blankNode,deliveryTestGapKey,deliveryTestGaps,draftKey,emptyCatalog,selectStage,stageApi,stageModeKey,type Catalog,type CoverageOverviewRow,type CoverageQuery,type CoverageRecord,type CoverageSelector,type CoverageTarget,type Definition,type DefinitionImprovementSource,type DialogueReference,type FollowUpType,type Kernel,type PendingTransition,type RunStage,type Scope,type StageDestination,type StageIndex,type StageKind,type StageRun,type TransitionKind,type TransitionPlan} from './stage-workflows';
 import {clearTransitionRetryKey,matchesTransition,readPendingTransition,settleStageDraft,settleTransitionDraft} from './workflow-transition';
 import StageDefinitionEditor from './StageDefinitionEditor';
 import WorkflowStagePage from './WorkflowStagePage';
-import type {StageInputIdentity} from './stage-workflows';
+import type {CoverageRecoveryTarget,StageInputIdentity} from './stage-workflows';
 import WorkflowKernelSettings from './WorkflowKernelSettings';
 import WorkflowDialog from './WorkflowDialog';
 import WorkflowDefinitionHistory from './WorkflowDefinitionHistory';
@@ -398,13 +399,15 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
  }
  const polling=createMemo(()=>asking()||busy()==='execute'||!!run()?.stages.some(s=>
   s.status==='running'&&s.execution_state!=='interrupted'||s.dialogue?.some(item=>item.status==='pending')));
+ const clarificationDue=createMemo(()=>run()?.stages.find(s=>s.clarification_wait?.state==='waiting')?.clarification_wait?.due_at);
  createEffect(()=>{
-  const id=runId();
-  if(!id||!polling())return;
+  const id=runId(),fast=polling(),due=clarificationDue();
+  if(!id||!fast&&due===undefined)return;
   const timer=new AbortController();
   let handle:ReturnType<typeof setTimeout>;
-  async function poll(){try{const next=await stageApi.run(owner(),id,timer.signal);if(!timer.signal.aborted&&current())update(next);}catch{/* The action receipt or a manual refresh still reports errors. */}finally{if(!timer.signal.aborted)handle=setTimeout(poll,1400);}}
-  handle=setTimeout(poll,650);onCleanup(()=>{timer.abort();clearTimeout(handle);});
+  const interval=()=>fast?1400:Math.min(30000,Math.max(1400,(due??0)*1000-Date.now()));
+  async function poll(){try{const next=await stageApi.run(owner(),id,timer.signal);if(!timer.signal.aborted&&current())update(next);}catch{/* The action receipt or a manual refresh still reports errors. */}finally{if(!timer.signal.aborted)handle=setTimeout(poll,interval());}}
+  handle=setTimeout(poll,fast?650:interval());onCleanup(()=>{timer.abort();clearTimeout(handle);});
  });
  const [stopSubmitting,setStopSubmitting]=createSignal(false);
  async function stopExecution(operation:string){
@@ -423,7 +426,7 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
  }
  // Reuse the exact operation on a retry after a lost response, also after a reload.
  async function mutate<T>(label:string,identity:unknown,write:(op:string,legacy:boolean)=>Promise<T>,success:(v:T,op:string)=>void|Promise<void>,
-  savedOperation?:{key:string;onConflict?:()=>void;onFailure?:(message:string)=>void}):Promise<boolean>{
+  savedOperation?:{key?:string;onConflict?:()=>void;onFailure?:(message:string)=>void}):Promise<boolean>{
   if(busy()||openingSavedStage()||pendingTransition()||p.archived||sourceWasReplaced()&&label!=='start'&&label!=='define')return false;
   setBusy(label);if(!savedOperation?.onFailure)setError('');
   const key=savedOperation?.key??stageModeKey(owner())+':operation:'+label;
@@ -464,7 +467,8 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
   // A new attempt owns the stage status immediately, even when it fails quickly.
   if(name==='execute'&&p.arrival)p.onArrival(undefined);
   const conversation=['record_manual_check','change_original_requirement','reanchor_annotation',
-   'withdraw_carried_annotation','confirm_annotation'].includes(name)?(session??undefined):undefined;
+   'withdraw_carried_annotation','confirm_annotation','schedule_clarification',
+   'cancel_clarification'].includes(name)?(session??undefined):undefined;
   const revision=pending?.revision??r.revision;
   const footer=name==='approve'?root?.querySelector('.wf-footer'):undefined;
   const reviewDialog=name==='approve'?root?.querySelector('dialog[open] .wf-source-review'):undefined;
@@ -517,9 +521,10 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
     const saved=onReceipt&&v.stages.find(s=>s.node_id===n.id&&s.stage_session_id===session);
     if(saved)onReceipt(saved,op);
    }
-  },reopening&&session?{key:stageModeKey({...scope,conversation_id:session})+':review-recheck'}:
+  },reopening&&session?{key:stageModeKey({...scope,conversation_id:session})+':review-recheck',onFailure:pending?.onFailure}:
    name==='record_manual_check'&&pending&&conversation?{onConflict:pending.onConflict,onFailure:pending.onFailure,
-    key:stageModeKey({...scope,conversation_id:conversation})+':manual:'+JSON.stringify([payload.case_id,payload.action_id])}:undefined);
+    key:stageModeKey({...scope,conversation_id:conversation})+':manual:'+JSON.stringify([payload.case_id,payload.action_id])}:
+   pending?.onFailure?{onFailure:pending.onFailure}:undefined);
  }
  async function supplement(text:string,sourceType:FollowUpType,draftEdit?:string){
   const value=run(),target=stage();
@@ -604,8 +609,12 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
   const view=coverageOverview(),selected=run();
   if(!view||selected?.id!==view.run)return;
   coverageOpener=overviewTrigger;
+  const phase=reading.filter;
+  const gap=phase==='cases'||phase==='testing'?row.criterion_gaps?.find(item=>item[phase])
+   :phase==='gaps'||phase==='all'?row.criterion_gaps?.[0]:undefined;
   batch(()=>{
    setCoverageError('');
+   setCoverageReading(gap?{expanded:[],top:0,criterion:gap.index}:undefined);
    setCoverageOverview({...view,reading});
    setCoverage({project_id:selected.project_id,run_id:selected.id,node_id:row.node_id,
     stage_session_id:row.stage_session_id,selector:row.selector,row_id:row.row_id});
@@ -720,6 +729,38 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
    batch(()=>{update(live);closeCoverage();setCoverageReturn(source);p.onArrival(undefined);setPage(next.node_id);});
    settleView({row:target.row_id});
   }catch(e){if(current()&&coverage()===query)setCoverageError(errorText(e));}
+  finally{if(coverageRequest===request)coverageRequest=undefined;}
+ }
+ async function openCoverageRecovery(rowId:string,criterionIndex:number,target:CoverageRecoveryTarget,reading:CoverageReading){
+  const query=coverage();
+  if(!query||coverageRequest||historyStage())return;
+  const request=coverageRequest=new AbortController();
+  const source=captureCoverage(query,reading);
+  const valid=()=>!request.signal.aborted&&current()&&coverage()===query&&run()?.id===query.run_id;
+  const changed=()=>setCoverageError(t('缺项或阶段已有变化，请重读覆盖详情。','The gap or stage changed. Reload coverage.'));
+  const matches=(item:CoverageRecoveryTarget)=>item.node_id===target.node_id&&
+   item.stage_session_id===target.stage_session_id&&item.phase===target.phase&&
+   item.operation_id===target.operation_id&&item.approval_sha256===target.approval_sha256&&
+   item.status===target.status&&item.stage_name===target.stage_name;
+  setCoverageError('');
+  try{
+   const report=await stageApi.coverage(query,request.signal);
+   if(!valid())return;
+   const criterion=report.requirements.find(row=>row.row_id===rowId)?.criteria?.find(item=>item.index===criterionIndex);
+   if(report.revision===undefined||!criterion?.recovery_stages?.some(matches)){changed();return;}
+   const live=await stageApi.run({project_id:query.project_id,conversation_id:target.stage_session_id},query.run_id,request.signal);
+   if(!valid())return;
+   const origin=live.stages.some(stage=>stage.node_id===query.node_id&&stage.stage_session_id===query.stage_session_id);
+   const next=live.stages.find(stage=>stage.node_id===target.node_id&&stage.stage_session_id===target.stage_session_id);
+   const node=live.definition.nodes.find(stage=>stage.id===target.node_id);
+   if(!origin||!next||live.revision!==report.revision||live.revision<(run()?.revision??0)||
+      node?.kind!==target.phase||node.name!==target.stage_name||next.status!==target.status||
+      (next.operation_id??null)!==target.operation_id||(next.approval_sha256??null)!==target.approval_sha256){
+    changed();return;
+   }
+   batch(()=>{update(live);closeCoverage();setCoverageReturn(source);p.onArrival(undefined);setPage(next.node_id);});
+   settleView();
+  }catch(e){if(valid())setCoverageError(errorText(e));}
   finally{if(coverageRequest===request)coverageRequest=undefined;}
  }
  function returnToCoverage(){
@@ -838,6 +879,39 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
   openVersion(currentStage?.stage_session_id??activeStage?.stage_session_id??value.conversation_id);
  }
  const inLibrary=()=>choosing()||!run();
+ const preparationKey=createMemo(()=>{
+  const value=run(),target=stage();
+  const toolFreeFeedback=target?.status==='needs_input'&&
+   !Object.values(target.config.capabilities).some(items=>items.length);
+  if(!value||!target?.stage_session_id||!target.artifact||target.config.kernel!=='opencode'||
+     (!['review','approved'].includes(target.status)&&!toolFreeFeedback)||target.stage_session_id!==scope.conversation_id||
+     inLibrary()||historyStage()||openingSavedStage()||awaitingReceipt()||sourceWasReplaced()||p.archived)return;
+  return JSON.stringify([value.project_id,value.id,target.node_id,target.stage_session_id]);
+ });
+ createEffect(()=>{
+  if(!preparationKey())return;
+  const value=untrack(run)!,target=untrack(stage)!;
+  const request=new AbortController();
+  let timer:number|undefined;
+  const onVisible=()=>{
+   if(document.visibilityState!=='visible'||timer!==undefined)return;
+   timer=window.setTimeout(()=>{
+    if(document.visibilityState!=='visible'){
+     timer=undefined;
+     return;
+    }
+    document.removeEventListener('visibilitychange',onVisible);
+    void stageApi.prepareDialogue(value,target,request.signal).catch(()=>{});
+   },750);
+  };
+  document.addEventListener('visibilitychange',onVisible);
+  onVisible();
+  onCleanup(()=>{
+   window.clearTimeout(timer);
+   document.removeEventListener('visibilitychange',onVisible);
+   request.abort();
+  });
+ });
  const viewTitle=createMemo(()=>{
   const currentNode=displayedNode(),currentStage=historyStage()??stage();
   if(inLibrary()||!currentNode||!currentStage)return undefined;
@@ -951,6 +1025,7 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
    </Show>
   </div>
   <div class="wf-toolbar-actions">
+   <WorkflowStation locale={p.locale} toolbar/>
    <Show when={run()&&!inLibrary()&&!historyStage()&&run()!.definition.nodes.some(item=>item.kind==='requirements')}>
     <button ref={overviewTrigger} type="button" class="wf-toolbar-settings wf-overview-trigger"
      title={t('覆盖总览','Coverage overview')} aria-label={t('覆盖总览','Coverage overview')} aria-haspopup="dialog" onClick={openOverview}>
@@ -977,7 +1052,9 @@ export default function WorkflowStudio(p:{arrival?:WorkflowArrival;onArrival:(a:
    <WorkflowIcon name="back" size={15}/>{t('返回覆盖总览','Back to coverage overview')}
   </button></Show>
   <Show when={coverage()} keyed>{query=><WorkflowCoverage origin={query} revision={run()?.revision??0} error={coverageError()}
-   restore={coverageReading()} t={t} onTarget={(target,reading)=>void openCoverageTarget(target,reading)}/>}</Show>
+   restore={coverageReading()} t={t} onReload={()=>setCoverageError('')}
+   onTarget={(target,reading)=>void openCoverageTarget(target,reading)}
+   onRecovery={(row,index,target,reading)=>void openCoverageRecovery(row,index,target,reading)}/>}</Show>
  </WorkflowDialog>
  <Show when={coverageReturn()&&!inLibrary()}>
   <button type="button" class="wf-link wf-return-coverage" onClick={returnToCoverage}>{t('返回需求覆盖','Back to requirement coverage')}</button>

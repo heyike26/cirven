@@ -28,11 +28,14 @@ _protocols = importlib.util.module_from_spec(_protocol_spec)
 _protocol_spec.loader.exec_module(_protocols)
 
 SCHEMA = 'cirven.private-user-state.v1'
+WORKFLOW_SCHEMA = 'cirven.private-user-state.v2'
 MANIFEST = 'USER_STATE.private.json'
 MAX_FILES = 100_000
 MAX_BYTES = 32 * 1024 ** 3
 RESERVE_BYTES = 1024 ** 3
 COMPATIBILITY = ('runtime/electron/version', 'runtime/opencode/opencode.exe')
+PROGRAM_MANIFEST = 'PACKAGE_MANIFEST.json'
+_WORKFLOW_CODE = re.compile(r'(?:apps|packages)/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.py')
 EXCLUDED = ('tmp', 'cache', 'crashes', 'logs', 'controller-boot.log', 'controller-port.json',
             'local-access.token', 'worker.lock', 'local-appdata/Microsoft/Edge', 'appdata/Microsoft/Edge',
             'home/appdata/Local/Microsoft/Windows/INetCache',
@@ -118,10 +121,12 @@ def _hash(path):
     return digest.hexdigest()
 
 
-def _read(path, maximum=16 * 1024 * 1024):
+def _read(path, maximum=16 * 1024 * 1024, *, expected_sha256=None):
     with _open(path) as f:
         raw = f.read(maximum + 1)
     _require(len(raw) <= maximum, 'Metadata exceeds its bound')
+    _require(expected_sha256 is None or hashlib.sha256(raw).hexdigest() == expected_sha256,
+             'Recovery metadata hash differs')
     try:
         return json.loads(raw)
     except (ValueError, UnicodeError) as error:
@@ -257,9 +262,101 @@ def _database(root):
     try:
         _require(connection.execute('PRAGMA integrity_check').fetchall() == [('ok',)], 'Database integrity check failed')
         _require(connection.execute('PRAGMA foreign_key_check').fetchone() is None, 'Database foreign keys are invalid')
-        return [r[0] for r in connection.execute('SELECT version FROM schema_migrations ORDER BY version')]
+        versions = [r[0] for r in connection.execute('SELECT version FROM schema_migrations ORDER BY version')]
+        tables = {name for (name,) in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        workflow_tables = ('stage_workflow_runs', 'stage_workflow_approvals')
+        _require('057_stage_workflows.sql' not in versions or all(table in tables for table in workflow_tables),
+                 'Workflow approval history tables are missing')
+        # A pending run also needs the current approval rules after recovery.
+        # In particular, no approval rows does not establish that a run is safe.
+        has_workflow_state = any(table in tables and connection.execute(
+            f'SELECT 1 FROM {table} LIMIT 1').fetchone() is not None for table in workflow_tables)
+        protocols = {_protocols.WORKFLOW_APPROVAL} if has_workflow_state else set()
+        if 'stage_workflow_approvals' in tables:
+            field = _protocols.FILE_CHECK_EVIDENCE_FIELD
+            if connection.execute("SELECT 1 FROM stage_workflow_approvals "
+                    "WHERE CASE WHEN instr(body, ?) > 0 THEN json_type(body, ?) IS NOT NULL ELSE 0 END LIMIT 1",
+                    (f'"{field}"', f'$.{field}')).fetchone():
+                protocols.add(_protocols.WORKFLOW_FILE_CHECKS)
+        return versions, protocols
     finally:
         connection.close()
+
+
+def _state_protocols(rows, workflow_protocols):
+    return sorted(set(_protocols.requirements(rows)) | workflow_protocols)
+
+
+def _validate_workflow_readers(pins):
+    required = _protocols.READERS[_protocols.WORKFLOW_APPROVAL]
+    _require(isinstance(pins, dict) and set(required).issubset(pins) and len(pins) <= MAX_FILES
+             and all(_WORKFLOW_CODE.fullmatch(name) and isinstance(pin, str)
+                     and re.fullmatch('[0-9a-f]{64}', pin) for name, pin in pins.items()),
+             'Invalid workflow approval state protocol reader pins')
+
+
+def _workflow_readers(package):
+    # Include shared application modules called by the workflow review gate.
+    pins = {name: row.get('sha256') for name, row in package.items() if _WORKFLOW_CODE.fullmatch(name)}
+    _validate_workflow_readers(pins)
+    return pins
+
+
+def _check_workflow_reader_bytes(root, pins):
+    for name, pin in pins.items():
+        try:
+            actual = _hash(root / _name(name))
+        except (OSError, RecoveryError) as error:
+            raise RecoveryError('Workflow approval state protocol reader unavailable: ' + name) from error
+        _require(actual == pin, 'Workflow approval state protocol reader bytes differ: ' + name)
+
+
+def workflow_source_pins(root):
+    """Identify approval code in a shipped package or an unpackaged source tree."""
+    root = _local(root)
+    manifest_path = root / PROGRAM_MANIFEST
+    if os.path.lexists(manifest_path):
+        manifest = _read(manifest_path)
+        _require(manifest.get('schema') == 'eeas.native-companion-package.v1', 'Unsupported program package')
+        pins = _workflow_readers({row['path']: row for row in manifest['files']})
+        _check_workflow_reader_bytes(root, pins)
+        return pins
+
+    def raise_walk_error(error):
+        raise error
+
+    pins = {}
+    for source in ('apps', 'packages'):
+        for folder, directories, files in os.walk(root / source, onerror=raise_walk_error):
+            current = _no_links(folder)
+            directories[:] = [name for name in directories
+                              if name not in {'node_modules', '__pycache__'} and not name.startswith('.')]
+            for name in files:
+                path = current / name
+                relative = path.relative_to(root).as_posix()
+                if _WORKFLOW_CODE.fullmatch(relative):
+                    _require(len(pins) < MAX_FILES, 'Workflow approval state protocol reader limit')
+                    pins[relative] = _hash(path)
+    _validate_workflow_readers(pins)
+    return pins
+
+
+def _saved_workflow_readers(value, target_package, target_sha):
+    if value['schema'] == WORKFLOW_SCHEMA:
+        return value['workflow_approval_readers']
+    if value['program_manifest_sha256'] == target_sha:
+        return _workflow_readers(target_package)
+    # Legacy snapshots only recorded the original manifest's digest. Recover
+    # that exact manifest for cross-build comparison without opening user data.
+    source = value.get('source_installation')
+    try:
+        _require(isinstance(source, str) and '\x00' not in source and Path(source).is_absolute(),
+                 'Invalid original program path')
+        manifest = _read(_local(source) / PROGRAM_MANIFEST, expected_sha256=value['program_manifest_sha256'])
+        _require(manifest.get('schema') == 'eeas.native-companion-package.v1', 'Invalid original program manifest')
+        return _workflow_readers({row['path']: row for row in manifest['files']})
+    except (OSError, ValueError, AttributeError, KeyError, TypeError) as error:
+        raise RecoveryError('Workflow approval state protocol needs the original program manifest for cross-build restore') from error
 
 
 def _copy(root, target, rows):
@@ -321,14 +418,21 @@ def _no_live_workflow(data):
 
 
 def backup(installation, destination):
+    program_sha = _hash(_local(installation) / PROGRAM_MANIFEST)
     root, package = _installation(installation); _stopped(root)
+    _require(_hash(root / PROGRAM_MANIFEST) == program_sha, 'Source program changed during compatibility check')
     data = _local(root / 'user-data'); destination = _local(destination)
     _require(data.is_dir() and not os.path.lexists(destination), 'Choose an absent backup directory')
     _require(not destination.is_relative_to(root), 'Keep private backups outside the program directory')
     renderer_origin = _renderer_origin(data)
     policy = _cache_policy(CURRENT_CACHE_EXCLUSION_POLICY)
     _no_live_workflow(data)
-    versions = _database(data); rows, total = _inventory(data, cache_exclusion_policy=policy)
+    versions, workflow_protocols = _database(data)
+    pins = None
+    if _protocols.WORKFLOW_APPROVAL in workflow_protocols:
+        pins = _workflow_readers(package)
+        _check_workflow_reader_bytes(root, pins)
+    rows, total = _inventory(data, cache_exclusion_policy=policy)
     migration_pins = {}
     for version in versions:
         _name(version); name = 'packages/domain/migrations/' + version
@@ -339,23 +443,29 @@ def backup(installation, destination):
     stage = destination.with_name(destination.name + '.partial-' + uuid.uuid4().hex)
     _private(stage); (stage / 'data').mkdir()
     _copy(data, stage / 'data', rows)
-    _require(_inventory(data, cache_exclusion_policy=policy)[0] == rows and _database(stage / 'data') == versions
+    _require(_inventory(data, cache_exclusion_policy=policy)[0] == rows and _database(stage / 'data') == (versions, workflow_protocols)
              and _renderer_origin(data) == renderer_origin, 'Source state changed during backup')
     _stopped(root)
-    value = {'schema': SCHEMA, 'owner': _owner(), 'source_installation': str(root), 'source_data': str(data),
-        'program_manifest_sha256': _hash(root / 'PACKAGE_MANIFEST.json'), 'entries': rows, 'bytes': total,
+    value = {'schema': WORKFLOW_SCHEMA if pins is not None else SCHEMA,
+        'owner': _owner(), 'source_installation': str(root), 'source_data': str(data),
+        'program_manifest_sha256': program_sha, 'entries': rows, 'bytes': total,
         'renderer_origin': renderer_origin,
-        'required_state_protocols': _protocols.requirements(rows),
+        'required_state_protocols': _state_protocols(rows, workflow_protocols),
         'migrations': migration_pins, 'compatibility': {n: package[n]['sha256'] for n in COMPATIBILITY},
         'excluded': list(EXCLUDED), 'cache_exclusion_policy': policy,
         'unknown_outcomes': 'PRESERVED_OPAQUE_NEVER_REPLAYED',
         'scope': 'Private local same-user durable desktop state; not a public distribution or portable credentials export'}
+    if pins is not None:
+        value['workflow_approval_readers'] = pins
     _write(stage / MANIFEST, value)
     digest = _hash(stage / MANIFEST)
     (stage / (MANIFEST + '.sha256')).write_text(digest + '\n', encoding='ascii')
     verify(stage, digest)
     _stopped(root)
     _no_live_workflow(data)
+    _require(_hash(root / PROGRAM_MANIFEST) == program_sha, 'Source program changed before backup publication')
+    if pins is not None:
+        _check_workflow_reader_bytes(root, pins)
     _publish(stage, destination)
     return {'status': 'BACKUP_COMPLETE', 'path': str(destination), 'manifest_sha256': digest,
         'files': sum(r['kind'] == 'file' for r in rows.values()), 'bytes': total,
@@ -363,15 +473,24 @@ def backup(installation, destination):
 
 
 def verify(backup_directory, expected_sha256=None):
+    value, digest, _ = _verify(backup_directory, expected_sha256)
+    return value, digest
+
+
+def _verify(backup_directory, expected_sha256=None):
     root = _local(backup_directory)
     digest = _hash(root / MANIFEST)
     with _open(root / (MANIFEST + '.sha256')) as f:
         sidecar = f.read(128).decode('ascii').strip()
     _require(re.fullmatch('[0-9a-f]{64}', sidecar) and digest == sidecar
              and (expected_sha256 is None or digest == expected_sha256), 'Backup manifest hash differs')
-    value = _read(root / MANIFEST)
+    value = _read(root / MANIFEST, expected_sha256=digest)
     _require(isinstance(value, dict), 'Invalid backup metadata')
-    _require(value.get('schema') == SCHEMA and value.get('owner') == _owner(), 'This backup belongs to a different OS user')
+    schema = value.get('schema')
+    _require(schema in (SCHEMA, WORKFLOW_SCHEMA), 'Unsupported private backup state protocol format')
+    _require(value.get('owner') == _owner(), 'This backup belongs to a different OS user')
+    program_sha = value.get('program_manifest_sha256')
+    _require(isinstance(program_sha, str) and re.fullmatch('[0-9a-f]{64}', program_sha), 'Invalid saved program digest')
     policy = _cache_policy(value.get('cache_exclusion_policy', LEGACY_CACHE_EXCLUSION_POLICY))
     _require(isinstance(value, dict), 'Invalid backup metadata')
     _require(isinstance(value.get('migrations'), dict) and 0 < len(value['migrations']) <= 1000, 'Invalid migration pins')
@@ -400,11 +519,21 @@ def verify(backup_directory, expected_sha256=None):
     _require(type(value.get('bytes')) is int and total == value['bytes'] and total <= MAX_BYTES, 'Invalid backup byte limit')
     actual, actual_bytes = _inventory(root / 'data', exclude=False)
     _require(actual == rows and actual_bytes == total, 'Backup files are missing, changed or unexpected')
-    _require(_database(root / 'data') == list(value['migrations']), 'Backup migration records differ')
-    required = _protocols.requirements(rows)
-    _require('required_state_protocols' not in value or value['required_state_protocols'] == required,
-             'Backup state protocol requirements differ from its actual files')
-    return value, digest
+    versions, workflow_protocols = _database(root / 'data')
+    _require(versions == list(value['migrations']), 'Backup migration records differ')
+    required = _state_protocols(rows, workflow_protocols)
+    if schema == WORKFLOW_SCHEMA:
+        _require(_protocols.WORKFLOW_APPROVAL in required, 'Backup has no saved workflow approval state')
+        _validate_workflow_readers(value.get('workflow_approval_readers'))
+    else:
+        _require('workflow_approval_readers' not in value, 'Unexpected workflow approval state protocol pins in legacy backup')
+    # Older backup tools recorded filenames alone or the first workflow
+    # protocol. Restore always uses the requirements recomputed from the database.
+    earlier = [item for item in required if item != _protocols.WORKFLOW_FILE_CHECKS]
+    _require('required_state_protocols' not in value or
+             value['required_state_protocols'] in (required, earlier, _protocols.requirements(rows)),
+             'Backup state protocol requirements differ from its contents')
+    return value, digest, required
 
 
 def _restored_directory_bindings(stage, source_roots):
@@ -523,17 +652,21 @@ def _restore_plan(backup_directory, installation, expected_sha256=None, expected
     _require(_hash(root / 'PACKAGE_MANIFEST.json') == manifest_sha256, 'Target program changed during compatibility check')
     destination = _local(root / 'user-data')
     _require(not os.path.lexists(destination), 'Restore requires a fresh installation with no user-data directory')
-    value, digest = verify(backup_directory, expected_sha256)
+    value, digest, required = _verify(backup_directory, expected_sha256)
     _require(all(package.get(n, {}).get('sha256') == pin for n, pin in value['compatibility'].items())
              and set(value['compatibility']) == set(COMPATIBILITY), 'Runtime compatibility differs')
     for version, pin in value['migrations'].items():
         _name(version)
         _require(package.get('packages/domain/migrations/' + version, {}).get('sha256') == pin,
                  'Target cannot interpret the saved migration; no reverse migration is performed')
-    required = _protocols.requirements(value['entries'])
     _check_state_protocols(root, required)
+    pins = None
+    if _protocols.WORKFLOW_APPROVAL in required:
+        pins = _saved_workflow_readers(value, package, manifest_sha256)
+        _require(_workflow_readers(package) == pins, 'Target workflow approval state protocol rules differ from the saved program')
+        _check_workflow_reader_bytes(root, pins)
     _require(_hash(root / 'PACKAGE_MANIFEST.json') == manifest_sha256, 'Target program changed during compatibility check')
-    return root, value, digest, manifest_sha256, required
+    return root, value, digest, manifest_sha256, required, pins
 
 
 def _check_state_protocols(root, required):
@@ -545,7 +678,7 @@ def _check_state_protocols(root, required):
 
 
 def check_target(backup_directory, installation, expected_sha256=None, *, expected_program_sha256=None):
-    root, value, digest, program_sha, required = _restore_plan(
+    root, value, digest, program_sha, required, _ = _restore_plan(
         backup_directory, installation, expected_sha256, expected_program_sha256)
     return {'status': 'RESTORE_TARGET_COMPATIBLE', 'path': str(root), 'manifest_sha256': digest,
             'program_manifest_sha256': program_sha, 'required_state_protocols': required,
@@ -554,7 +687,7 @@ def check_target(backup_directory, installation, expected_sha256=None, *, expect
 
 
 def restore(backup_directory, installation, expected_sha256=None, *, expected_program_sha256=None):
-    root, value, digest, program_sha, required = _restore_plan(
+    root, value, digest, program_sha, required, pins = _restore_plan(
         backup_directory, installation, expected_sha256, expected_program_sha256)
     destination = _local(root / 'user-data')
     _require(shutil.disk_usage(root).free >= value['bytes'] + RESERVE_BYTES, 'Insufficient free space for restoration')
@@ -564,7 +697,9 @@ def restore(backup_directory, installation, expected_sha256=None, *, expected_pr
         for name, row in value['entries'].items():
             if row['kind'] == 'file':
                 _protocols.restore_kernel_mode(stage / name, name, row['sha256'])
-    _require(_database(stage) == list(value['migrations']), 'Restored database differs')
+    workflow_protocols = {_protocols.WORKFLOW_APPROVAL, _protocols.WORKFLOW_FILE_CHECKS}
+    _require(_database(stage) == (list(value['migrations']), workflow_protocols.intersection(required)),
+             'Restored database differs')
     # Immutable historical paths map into this restored data root, never back into a live installation.
     previous = _read(stage / 'restore-provenance.json') if (stage / 'restore-provenance.json').exists() else None
     roots = [value['source_data']]
@@ -580,7 +715,10 @@ def restore(backup_directory, installation, expected_sha256=None, *, expected_pr
     provenance = {'schema_version': 'eeas.restore-provenance.v1',
         'allowed_source_data_dirs': roots, 'snapshot_sha256': digest, 'snapshot_id': snapshot_id,
         'manifest_sha256': digest, 'target_data_dir': str(destination),
-        'directory_bindings': bindings, 'renderer_source_origin': value.get('renderer_origin')}
+        'directory_bindings': bindings, 'renderer_source_origin': value.get('renderer_origin'),
+        'renderer_local_storage_in_snapshot': any(
+            row['kind'] == 'file' and name.casefold().startswith('session/local storage/leveldb/')
+            for name, row in value['entries'].items())}
     if managed is not None:
         provenance['managed_file_bindings_ref'] = managed
     _write(stage / 'restore-provenance.json', provenance)
@@ -588,6 +726,9 @@ def restore(backup_directory, installation, expected_sha256=None, *, expected_pr
     _stopped(root)
     _require(_hash(root / 'PACKAGE_MANIFEST.json') == program_sha, 'Target program changed before restore publication')
     _check_state_protocols(root, required)
+    if pins is not None:
+        _check_workflow_reader_bytes(root, pins)
+        _require(_hash(root / PROGRAM_MANIFEST) == program_sha, 'Target program changed before restore publication')
     _publish(stage, destination)
     return {'status': 'RESTORE_COMPLETE', 'path': str(destination), 'manifest_sha256': digest,
         'program_manifest_sha256': program_sha, 'required_state_protocols': required,

@@ -17,6 +17,11 @@ from packages.dynamic_workflow.stage_numeric_limits import (
 )
 from packages.dynamic_workflow.stage_runtime_json import distinct_rules, results_match, valid_digest, valid_rules
 from packages.dynamic_workflow.stage_browser_observation import METHOD as BROWSER_METHOD, browser_action_valid, browser_receipt_matches
+from packages.dynamic_workflow.stage_hmi import TOOL as HMI_TOOL, approved_simulation, simulation_observation
+from packages.dynamic_workflow.stage_ui_audit import (
+    APPROVAL_MESSAGE as UI_AUDIT_APPROVAL_MESSAGE, POINTER as UI_AUDIT_POINTER, TOOL as UI_AUDIT_TOOL,
+    approved_ui_suite,
+)
 from packages.extensions.schema import safe_member
 
 MANUAL_METHOD = "manual_observation"
@@ -62,6 +67,8 @@ MCP_READBACK_QUALIFIERS = {"point_id":"measurement_point","condition_id":"operat
 
 
 def readback_descriptor_ok(action):
+    if action.get("tool") == HMI_TOOL:
+        return False
     plan = action.get("hardware_readback")
     base = {"device_id","device_id_pointer","sample_time_pointer"}
     if not isinstance(plan,dict):
@@ -189,7 +196,8 @@ def transition_descriptor_ok(action):
                                                "request_argument","applied_id_pointer"}:
         return False
     cmd, args, parameter = plan["command_tool"], plan["command_arguments"], plan["request_argument"]
-    if (not isinstance(cmd,str) or not cmd.strip() or len(cmd)>256 or cmd==action.get("tool")
+    if (not isinstance(cmd,str) or not cmd.strip() or len(cmd)>256 or cmd in (action.get("tool"), HMI_TOOL, UI_AUDIT_TOOL)
+            or action.get("tool") == UI_AUDIT_TOOL
             or not isinstance(args,dict) or not isinstance(parameter,str)
             or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}",parameter) or parameter in args
             or not readback_descriptor_ok(action)):
@@ -429,6 +437,10 @@ def case_action_issues(case, *, require_streams=False, extended_contrast=False, 
         invocations = set()
         for action in actions:
             method = action["method"]
+            if action.get("tool") == HMI_TOOL and approved_simulation(action) is None:
+                return [f"{case['id']} / {action['id']} 须明确使用模拟器场景、屏幕尺寸、前后状态和画面变化预期"]
+            if action.get("tool") == UI_AUDIT_TOOL and approved_ui_suite(action) is None:
+                return [f"{case['id']} / {action['id']} {UI_AUDIT_APPROVAL_MESSAGE}"]
             if method in ("mcp_response","mcp_transition"):
                 if method=="mcp_transition" and not transition_descriptor_ok(action):
                     return [f"{case['id']} / {action['id']} 须提供独立读回、不同的前后状态及宿主生成的命令关联号"]
@@ -636,6 +648,28 @@ def _action_record(latest, case, action, *, require_streams=False):
         return record
     if record.get("kind") != "check":
         return None
+    if action.get("tool") == UI_AUDIT_TOOL and record.get("status") == "passed":
+        suite = approved_ui_suite(action)
+        if suite is None:
+            return None
+        expected = action_digest(suite)
+        if (record.get("method") != "mcp_response" or record.get("tool") != UI_AUDIT_TOOL
+                or record.get("pointer") != UI_AUDIT_POINTER or not record.get("connector_dispatch_id")
+                or record.get("expected_sha256") != expected or record.get("observed_sha256") != expected
+                or ("ui_audit_report_sha256" in record and not valid_digest(record["ui_audit_report_sha256"]))):
+            return None
+    if action.get("tool") == HMI_TOOL and record.get("status") == "passed":
+        simulation = approved_simulation(action)
+        if simulation is None:
+            return None
+        observed = simulation_observation(simulation, record.get("simulator_observation"))
+        expected = hashlib.sha256(_json_value(action["expected_json"]).encode()).hexdigest()
+        if (record.get("method") != "mcp_response" or not record.get("connector_dispatch_id")
+                or record.get("hardware_readback") is not None
+                or record.get("simulator_reference_frames") != simulation.get("reference_frames")
+                or record.get("observed_sha256") != expected or record.get("expected_sha256") != expected
+                or observed is None or _canonical(observed) != _canonical(simulation)):
+            return None
     if action["method"]=="mcp_transition":
         if record.get("status")=="passed" and not transition_receipt_matches(action,record):
             return None

@@ -13,7 +13,7 @@ import uuid
 from packages.adapters.cua_desktop_input import _copy, _integer, _json_result, NativeCuaSessionFactory
 from packages.adapters.windows_desktop_region import surface_reference, _sha
 from packages.adapters.windows_native_window_host import Win32WindowApi, HANDLE, DWORD, LONG, BOOL, RECT
-from packages.domain.local_workspaces import digest
+from packages.domain.canonical_json import digest
 
 
 class CurrentContextError(ValueError):

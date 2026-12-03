@@ -33,6 +33,7 @@ button.as-conversation-manager-name{cursor:pointer}
 .as-conversation-organization-status{display:flex;align-items:center;gap:12px;flex-wrap:wrap;min-width:0;padding:8px 12px;border:1px solid var(--as-stroke,#dfe0e2);border-radius:8px;font-size:13px;line-height:20px;background:var(--as-surface,#fff)}
 .as-conversation-organization-status>span{flex:1;min-width:160px;overflow-wrap:anywhere}
 .as-conversation-organization-status button{flex:none;padding:4px 8px;border:0;border-radius:4px;background:transparent;color:inherit;cursor:pointer}
+[data-chat-creation] button:disabled{color:var(--as-muted,#6e7175);cursor:default}
 .as-sidebar-tools{display:flex;flex:none;align-items:center;gap:8px;width:100%;min-width:0;margin-top:4px;padding:8px;border:0;border-radius:8px;background:transparent;color:var(--as-muted,#6e7175);font-size:13px;line-height:20px;text-align:start;cursor:pointer}
 .as-sidebar-tools>span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .as-sidebar-tools:hover{background:#e7eaed;color:var(--as-ink,#36393c)}

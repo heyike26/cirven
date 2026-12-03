@@ -5,6 +5,7 @@ import {ObservationFiles} from './WorkflowManualFiles';
 import {TestBenchDetails} from './WorkflowTestBench';
 import {WorkflowIcon} from './WorkflowIcon';
 import WorkflowHardwareReadback,{WorkflowDeviceTransition} from './WorkflowHardwareReadback';
+import WorkflowSimulatorEvidence from './WorkflowSimulatorEvidence';
 import {stageApi,type ReworkEvidence,type RunStage,type StageRun} from './stage-workflows';
 
 export default function WorkflowReworkEvidence(p:{
@@ -54,6 +55,7 @@ export default function WorkflowReworkEvidence(p:{
            <span class="wf-status" data-status="failed">{item.status==='blocked'?p.t('受阻','Blocked'):p.t('失败','Failed')}</span>
           </div>
           <Show when={item.at??item.recorded_at}>{at=><time dateTime={at()}>{new Date(at()).toLocaleString()}</time>}</Show>
+          <WorkflowSimulatorEvidence evidence={item} t={p.t}/>
           <dl>
            <Show when={item.environment}>{text=><div><dt>{p.t('实测环境','Environment')}</dt><dd>{text()}</dd></div>}</Show>
            <Show when={item.observation??item.detail}>{text=><div><dt>{p.t('现场记录','Observation')}</dt><dd>{text()}</dd></div>}</Show>

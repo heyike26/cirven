@@ -19,6 +19,7 @@ import unicodedata
 from jsonschema import Draft202012Validator
 
 from packages.dynamic_workflow.stage_browser_observation import METHOD as BROWSER_METHOD, NETWORK_TRANSITIONS
+from packages.dynamic_workflow.stage_hmi import TOOL as HMI_TOOL
 from packages.dynamic_workflow.stage_display_behavior import (
     compound_display, conditioned_display_parts, display_assertion, display_network_transition, observes_display,
 )
@@ -3181,6 +3182,50 @@ def _source_acceptance_issues(row):
     return issues
 
 
+_UI_QUALITY_GUIDANCE = {
+    "cases": (
+        "按已审范围建立页面、目标尺寸、初始状态、操作输入、用户可见反馈和证据的对应关系。"
+        "适用时覆盖正常、加载、无数据、异常、失联与恢复。单列操作无反馈、结果错误、导航错误的可判定反例。"
+        "用已确认的尺寸、语言和输入方式检查文字截断、遮挡、焦点及动效。"
+        "若已授权 cirven_ui_audit，mcp_response 比较 /suite，固定预设、执行清单摘要、已登记时的覆盖清单摘要、"
+        "verdict=pass 及非空的逐窗口和配置 PASS 列表。应用整体验收使用已设 require_complete 的预设。"
+        "若本节点选择的本机连接器提供 cirven_hmi_simulate，按已登记场景拟订 mcp_response。"
+        "使用 /observation，预期同时含 environment=simulator、framework、scenario、viewport、before、after 和 frame_changed。"
+        "仅在项目提供并确认 RGB888 参考帧摘要时，增加 reference_frames，键为 before_sha256 或 after_sha256。"
+        "按项目确认的尺寸和状态填预期，禁止替该动作填写硬件回读。"
+        "HMI 区分浏览器、模拟器与出样实机的证据等级。缺少影响执行的显示规格或操作方式时提问。"
+    ),
+    "design": (
+        "在原设计条目中交接页面层级、可复用组件、状态与业务数据的映射，以及目标屏尺寸和主要输入方式。"
+        "说明信息层级、布局、字级、留白、颜色和按压、等待、警报、失败反馈。"
+        "有设计稿或已审风格时沿用已确认的结构和资源。用相同尺寸和状态的可运行渲染比较候选。"
+        "HMI 按项目选定的 UI 框架、显示参数及触控、实体键或编码器设计。缺少影响设计的条件时提问。"
+    ),
+    "development": (
+        "从已审组件、状态和用例实现可运行的界面。使用相同场景和目标尺寸渲染，"
+        "比较实现和设计后只修受影响部分；保留可复现的实际输入、输出、运行环境及问题的定位依据。"
+    ),
+    "testing": (
+        "按同一已审尺寸和状态执行可重复的确定性检查。优先核对操作是否触发、实际结果、显示与焦点。"
+        "需要主观视觉判断时，用同条件的渲染做对照并保留证据。"
+        "模拟器结果按模拟环境记录；涉及实体设备的显示、输入或联动仍需原设备读回或实测。"
+    ),
+}
+
+
+def _ui_quality_basis(approved, inputs):
+    requirements = dict.fromkeys(row["id"] for row in _upstream(approved, "requirements")
+                                 if "frontend" in row.get("surfaces", ()))
+    frontend_checks = set(_SURFACE_SPECIALTIES["frontend"])
+    for case in _upstream(approved, "cases"):
+        if frontend_checks.intersection(case.get("coverage", ())):
+            requirements.update(dict.fromkeys(case.get("requirement_ids", ())))
+    for entry in (inputs.get("approved_case_handoff") or {}).get("actions", ()):
+        if entry["action"]["method"] == BROWSER_METHOD:
+            requirements.update(dict.fromkeys(row["requirement_id"] for row in entry["scenarios"]))
+    return list(requirements)
+
+
 def build_stage_prompt(kind, inputs, approved, template=None, annotations=None, *, version=CONTRACT_VERSION) -> str:
     """Return exactly the same UTF-8 prompt for equal JSON, preserving meaningful list order."""
     contract = stage_contract(kind,version=version)
@@ -3188,6 +3233,8 @@ def build_stage_prompt(kind, inputs, approved, template=None, annotations=None, 
               "approved_artifacts": approved, "user_inputs": inputs,
               "source_urs": source_urs(inputs) if kind == "requirements" else {},
               "annotations": annotations or [], "template": template}
+    if (guidance := _UI_QUALITY_GUIDANCE.get(kind)) and (basis := _ui_quality_basis(approved, inputs)):
+        bundle["ui_quality_guidance"] = {"requirement_ids": basis, "instructions": guidance}
     if kind=="requirements" and version in SOURCE_CLAUSE_CONTRACT_VERSIONS:
         bundle["source_clauses"] = source_clauses(bundle["source_urs"],version=version)
         if version in CASE_BINDING_CONTRACT_VERSIONS:
@@ -3900,7 +3947,8 @@ def _specialty_coverage(cases, errors, *, require_readback, dedupe_mcp_projectio
                 errors.append(f"{label} 的{name}专项引用有误，请关联本用例已列出的专项和验收动作")
                 continue
             method = action["method"]
-            if method not in _OBSERVABLE_SPECIALTIES or (category=="hardware" and method in ("container_suite", BROWSER_METHOD)):
+            if method not in _OBSERVABLE_SPECIALTIES or (category=="hardware" and (
+                    method in ("container_suite", BROWSER_METHOD) or action.get("tool") == HMI_TOOL)):
                 errors.append(f"{label} 的方法无法核验{name}专项，请指定可观察的运行或实测动作")
                 continue
             if require_readback and category=="hardware" and method in ("mcp_response","mcp_transition",MCP_MEASUREMENT_METHOD) and "hardware_readback" not in action:

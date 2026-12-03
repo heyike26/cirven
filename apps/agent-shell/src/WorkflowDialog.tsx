@@ -8,10 +8,11 @@ export function WorkflowDraftNotice(p:{message:string}){
 }
 
 export default function WorkflowDialog(p:{
-  open:boolean;title:string;onClose:()=>void;children:JSX.Element;side?:boolean;size?:'compact'|'regular'|'tools'|'originals';locale?:string;childScroll?:boolean;draftNotice?:string;scrollBasis?:string
+  open:boolean;title:string;onClose:()=>void;children:JSX.Element;side?:boolean;size?:'compact'|'regular'|'tools'|'originals'|'station';locale?:string;childScroll?:boolean;draftNotice?:string;scrollBasis?:string
 }){
   let dialog!:HTMLDialogElement;
   let body!:HTMLDivElement;
+  let heading!:HTMLHeadingElement;
   let lastScrollBasis:string|undefined;
   let trigger:HTMLElement|null=null;
   let backdropPress=false;
@@ -25,6 +26,7 @@ export default function WorkflowDialog(p:{
       trigger=document.activeElement instanceof HTMLElement?document.activeElement:null;
       backdropPress=false;
       dialog.showModal();
+      if(p.size==='station')heading.focus({preventScroll:true});
       if(p.scrollBasis!==undefined&&p.scrollBasis!==lastScrollBasis)body.scrollTop=0;
       lastScrollBasis=p.scrollBasis;
     } else if(!p.open&&dialog.open){
@@ -38,7 +40,7 @@ export default function WorkflowDialog(p:{
     onPointerDown={event=>{backdropPress=event.target===dialog;}}
     onClick={event=>{if(backdropPress&&event.target===dialog)p.onClose();backdropPress=false;}}>
     <div class="wf-dialog-inner" data-draft-notice={p.draftNotice!==undefined||undefined}>
-      <header class="wf-dialog-heading"><h2 id={titleId}>{p.title}</h2>
+      <header class="wf-dialog-heading"><h2 id={titleId} ref={heading} tabIndex={p.size==='station'?-1:undefined}>{p.title}</h2>
         <button type="button" class="wf-icon-button" aria-label={p.locale==='en'?'Close':'关闭'} onClick={p.onClose}><WorkflowIcon name="close"/></button>
       </header>
       {p.draftNotice!==undefined&&<WorkflowDraftNotice message={p.draftNotice}/>}

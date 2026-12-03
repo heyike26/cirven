@@ -1,4 +1,5 @@
 import {api, ApiError, type ApiClient} from './api.ts';
+import {stationObservationCopy, stationTaskCopy, type SupervisorCenterLocale} from './supervisor-command-center-copy.ts';
 
 export interface SupervisorRef {id:string;revision:number;sha256:string}
 export interface SupervisorSettings {enabled:boolean;notifications_enabled:boolean;interval_seconds:number;revision:number;sha256:string}
@@ -155,7 +156,13 @@ export function supervisorTaskContext(task:SupervisorTask,peers:SupervisorTask[]
   if(ambiguous&&task.display_context?.conversation_created_at)return {labels,created_kind:'conversation',created_at:task.display_context.conversation_created_at};
   return {labels};
 }
-export function supervisorAlertStatus(alert:SupervisorAlert,translate:(message:string)=>string=value=>value):string{
+function stationAlertCopy(alert:SupervisorAlert,locale:SupervisorCenterLocale){
+  return alert.key&&alert.source_status?stationTaskCopy({key:alert.key,label:alert.label,source_status:alert.source_status},locale):undefined;
+}
+export function supervisorAlertLabel(alert:SupervisorAlert,locale:SupervisorCenterLocale){return stationAlertCopy(alert,locale)?.label??alert.label;}
+export function supervisorAlertStatus(alert:SupervisorAlert,translate:(message:string)=>string=value=>value,locale:SupervisorCenterLocale='zh-CN'):string{
+  const station=stationAlertCopy(alert,locale);
+  if(station?.status)return [stationObservationCopy(station.status,alert.observation_status,locale).primary,alert.actual_error_code].filter(Boolean).join(' · ');
   if(alert.actual_error_code)return alert.actual_error_code;
   if(alert.validation_status==='FAILED')return translate('验证失败');
   if(alert.observation_status&&alert.observation_status!=='CURRENT')return translate('观察待核查');
@@ -168,9 +175,15 @@ export function supervisorCreatedAt(value:string,locale='zh-CN'){
 }
 export function supervisorCounts(snapshot?:SupervisorSnapshot){const tasks=snapshot?.tasks??[];return {running:tasks.filter(t=>supervisorGroup(t)==='running').length,
   attention:tasks.filter(t=>supervisorGroup(t)==='attention').length,unacknowledged:snapshot?.alerts.filter(a=>!a.acknowledged).length??0};}
-export function supervisorTaskStatus(task:SupervisorTask,translate:(message:string)=>string=value=>value){const labels:Record<SupervisorClassification,string>={RUNNING:'运行中',WAITING_USER:task.wait_reason==='PERMISSION'?'等待授权':'等待补充',
+export function supervisorTaskLabel(task:SupervisorTask,locale:SupervisorCenterLocale){return stationTaskCopy(task,locale)?.label??task.label;}
+export function supervisorStationObservation(task:SupervisorTask,locale:SupervisorCenterLocale){
+  const status=stationTaskCopy(task,locale)?.status;
+  return status?stationObservationCopy(status,task.observation_status,locale):undefined;
+}
+export function supervisorTaskStatus(task:SupervisorTask,translate:(message:string)=>string=value=>value,locale:SupervisorCenterLocale='zh-CN'){const labels:Record<SupervisorClassification,string>={RUNNING:'运行中',WAITING_USER:task.wait_reason==='PERMISSION'?'等待授权':'等待补充',
   EXECUTION_RETURNED:'执行返回',EXECUTION_ERROR:'执行报错',TIMED_OUT:'超时，需核查',CANCEL_REQUESTED:'取消中',CANCELLED:'已取消',NEEDS_CHECK:'需核查'};
-  return translate(labels[task.classification])+(task.observation_status==='STALE'?translate(' · 观察过期'):task.observation_status==='NEEDS_CHECK_AFTER_RESTART'?translate(' · 重启后待核对'):'');}
+  const station=supervisorStationObservation(task,locale);
+  return station?.primary??(translate(labels[task.classification])+(task.observation_status==='STALE'?translate(' · 观察过期'):task.observation_status==='NEEDS_CHECK_AFTER_RESTART'?translate(' · 重启后待核对'):''));}
 export function supervisorObservedAt(value:string|null,locale='zh-CN'){if(!value)return '尚未观察';return new Intl.DateTimeFormat(locale,{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).format(new Date(value));}
 
 export interface SupervisorPanelState {snapshot?:SupervisorSnapshot;draft:SupervisorDraft;basis?:SupervisorSettings;dirty:boolean;busy:string;error:string;notice:string;unknown:boolean;conflict:boolean}

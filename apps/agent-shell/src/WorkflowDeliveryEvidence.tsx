@@ -1,8 +1,9 @@
 import {createEffect,createMemo,createSignal,For,onCleanup,Show} from 'solid-js';
 import {WorkflowIcon} from './WorkflowIcon';
 import WorkflowHardwareReadback,{WorkflowDeviceTransition} from './WorkflowHardwareReadback';
-import type {Definition,DeliveryObservation,DeviceTransitionEvidence,HardwareReadback} from './stage-workflows';
+import type {Definition,DeliveryObservation,DeviceTransitionEvidence,HardwareReadback,SimulatorEvidence} from './stage-workflows';
 import {ObservationFiles} from './WorkflowManualFiles';
+import WorkflowSimulatorEvidence from './WorkflowSimulatorEvidence';
 
 export type RuntimeBinding={
  path:string;sha256:string;locations:string[][];test_receipt_ids:string[];
@@ -12,7 +13,7 @@ export type ReleaseReplay={
  exit_code:number;control_exit_code:number|null;source_manifest_sha256:string;observed_output_sha256:string|null;
  empty_directories?:string[];
 };
-type DeliveryCheck={
+type DeliveryCheck=SimulatorEvidence&{
  action_id?:string|null;source:string;receipt_id?:string;hardware_readback?:HardwareReadback;
  transition_evidence?:DeviceTransitionEvidence;reconciles_dispatch_id?:string;reconciles_operation_id?:string;
 };
@@ -156,6 +157,7 @@ export default function WorkflowDeliveryEvidence(p:{receipt:EvidenceReceipt;defi
  const actions=()=>allActions().slice(0,Math.max(0,p.limit-bindings().length-replays().length));
  const t=p.t;
  const sourceLabel=(check:DeliveryCheck)=>check.source==='manual_observation'?t('人工实测','Manual observation'):
+  check.source==='hmi_simulator'?t('HMI 模拟器','HMI simulator'):
   check.source==='connector_response'?transitionDetails(check.transition_evidence)?t('设备转换','Device transition'):
    validReadback(check.hardware_readback)?t('设备回读','Device readback'):t('连接器响应','Connector response'):
   check.source==='automated_check'?t('自动检查','Automated check'):t('验收回执','Check receipt');
@@ -232,6 +234,7 @@ export default function WorkflowDeliveryEvidence(p:{receipt:EvidenceReceipt;defi
      <Show when={transitionDetails(check.transition_evidence)}>{value=>
       <WorkflowDeviceTransition value={value()} status="passed" embedded t={t}/>
      }</Show>
+     <WorkflowSimulatorEvidence evidence={check} t={t}/>
      <Show when={check.hardware_readback&&validReadback(check.hardware_readback)}><dl class="wf-subfields">
       <WorkflowHardwareReadback value={check.hardware_readback!} t={t}/>
      </dl></Show>

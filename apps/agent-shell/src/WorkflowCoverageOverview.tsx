@@ -113,6 +113,8 @@ export default function WorkflowCoverageOverview(p:{
        <strong>{row.title}</strong>
        <span class="wf-overview-gaps">
         <For each={gaps()}>{([phase,state])=><span data-state={state}>{p.t(...phases[phase])} · {p.t(...status[state])}</span>}</For>
+        <Show when={row.criterion_gaps?.length}>{count=><span data-state="missing">
+         {p.t(`${count()} 条验收标准待核`,count()===1?'1 acceptance criterion needs review':`${count()} acceptance criteria need review`)}</span>}</Show>
         <Show when={row.selector==='or'&&!hasStages(row)}>
          <span data-state="missing">{p.t('暂无可核对的下游阶段','No downstream stages to verify')}</span>
         </Show>

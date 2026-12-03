@@ -598,10 +598,12 @@ def portable_file_check(record):
 def _check_entry(record, *, file_checks):
     check = dict(receipt_id=record["id"], action_id=record.get("action_id"),
                  source=("manual_observation" if record["kind"] == "manual_check" else
+                         "hmi_simulator" if record.get("simulator_observation") or record.get("simulator_reference_frames") else
                          "connector_response" if record.get("method") in ("mcp_response","mcp_transition","mcp_measurement") else
                          "automated_check"),
                  **{key:record[key] for key in ("subject","hardware_readback","transition_evidence",
-                    "reconciles_dispatch_id","reconciles_operation_id") if record.get(key)})
+                    "reconciles_dispatch_id","reconciles_operation_id","simulator_observation",
+                    "simulator_reference_frames") if record.get(key)})
     if record.get("method") == BROWSER_METHOD and record.get("browser_observation"):
         proof = record["browser_observation"]
         observed = proof["result"]

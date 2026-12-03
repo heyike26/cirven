@@ -1,8 +1,45 @@
-"""Contain browser descendants started by a workflow observation."""
-from contextlib import contextmanager
+"""Contain descendants started by workflow observations or station kernels."""
+from contextlib import ExitStack, contextmanager
 import os
 import subprocess
 import time
+
+
+class WindowsJobCleanupError(ValueError):
+    """The processes owned by a Windows workflow job could not be confirmed stopped."""
+
+
+def _member_handles(job, api, close_handles):
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    capacity = 16
+    while capacity <= 1024:
+        class ProcessIds(c.Structure):
+            _fields_ = [("assigned", w.DWORD), ("listed", w.DWORD), ("ids", c.c_size_t * capacity)]
+
+        members = ProcessIds()
+        queried = api.QueryInformationJobObject(job, 3, c.byref(members), c.sizeof(members), None)
+        if queried and members.assigned == members.listed <= capacity:
+            break
+        if not queried and c.get_last_error() != 234:  # ERROR_MORE_DATA
+            raise c.WinError(c.get_last_error())
+        capacity = max(capacity * 2, members.assigned)
+    else:
+        raise WindowsJobCleanupError("工作流进程过多，未能核对退出")
+
+    for pid in members.ids[:members.listed]:
+        handle = api.OpenProcess(0x00101000, False, pid)  # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            if c.get_last_error() == 87:  # The process no longer has an openable PID.
+                continue
+            raise c.WinError(c.get_last_error())
+        close_handles.callback(api.CloseHandle, handle)
+        belongs = w.BOOL()
+        if not api.IsProcessInJob(handle, job, c.byref(belongs)):
+            raise c.WinError(c.get_last_error())
+        if belongs.value:
+            yield handle
 
 
 @contextmanager
@@ -30,7 +67,10 @@ def _windows_job():
     api.SetInformationJobObject.argtypes = (w.HANDLE, w.INT, c.c_void_p, w.DWORD)
     api.QueryInformationJobObject.argtypes = (w.HANDLE, w.INT, c.c_void_p, w.DWORD, c.c_void_p)
     api.AssignProcessToJobObject.argtypes = (w.HANDLE, w.HANDLE)
+    api.IsProcessInJob.argtypes = (w.HANDLE, w.HANDLE, c.POINTER(w.BOOL))
+    api.OpenProcess.argtypes, api.OpenProcess.restype = (w.DWORD, w.BOOL, w.DWORD), w.HANDLE
     api.TerminateJobObject.argtypes = (w.HANDLE, w.UINT)
+    api.WaitForSingleObject.argtypes, api.WaitForSingleObject.restype = (w.HANDLE, w.DWORD), w.DWORD
     api.CloseHandle.argtypes = (w.HANDLE,)
     job = api.CreateJobObjectW(None, None)
     if not job:
@@ -40,45 +80,80 @@ def _windows_job():
         policy.limits.flags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         if not api.SetInformationJobObject(job, 9, c.byref(policy), c.sizeof(policy)):
             raise c.WinError(c.get_last_error())
-        yield lambda process: _attach_browser(job, api, process)
-    finally:
         try:
-            if not api.TerminateJobObject(job, 0):
-                raise c.WinError(c.get_last_error())
-            deadline = time.monotonic() + 8
-            snapshot = Accounting()
-            while True:
+            yield job, api
+        finally:
+            try:
+                with ExitStack() as handles:
+                    members = tuple(_member_handles(job, api, handles))
+                    if not api.TerminateJobObject(job, 0):
+                        raise c.WinError(c.get_last_error())
+                    deadline = time.monotonic() + 8
+                    # Job accounting can reach zero before the process objects are signaled.
+                    for member in members:
+                        timeout_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                        if api.WaitForSingleObject(member, timeout_ms) != 0:  # WAIT_OBJECT_0
+                            raise WindowsJobCleanupError("未能确认工作流进程全部退出")
+                snapshot = Accounting()
                 if not api.QueryInformationJobObject(job, 1, c.byref(snapshot), c.sizeof(snapshot), None):
                     raise c.WinError(c.get_last_error())
-                if not snapshot.active_processes:
-                    break
-                if time.monotonic() >= deadline:
-                    raise ValueError("浏览器作业未确认全部退出")
-                time.sleep(0.1)
-        finally:
-            api.CloseHandle(job)
+                if snapshot.active_processes:
+                    raise WindowsJobCleanupError("工作流作业仍有活跃进程")
+            except OSError as exc:
+                raise WindowsJobCleanupError("未能确认工作流进程全部退出") from exc
+    finally:
+        api.CloseHandle(job)
 
 
-def _attach_browser(job, api, process):
+def _attach_process(job, api, process):
     import ctypes as c
     import psutil
 
     if not api.AssignProcessToJobObject(job, int(process._handle)):
         code = c.get_last_error()
-        process.kill()
-        process.wait(timeout=5)
+        try:
+            process.kill()
+            process.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise WindowsJobCleanupError("未能确认挂起的工作流进程退出") from exc
         raise c.WinError(code)
     psutil.Process(process.pid).resume()
 
 
 @contextmanager
+def windows_job_process(args, **options):
+    with _windows_job() as (job, api):
+        process = subprocess.Popen(args, creationflags=0x00000004, **options)  # CREATE_SUSPENDED
+        _attach_process(job, api, process)
+        yield process
+    try:
+        process.wait(timeout=5)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise WindowsJobCleanupError("未能确认工作流主进程退出") from exc
+
+
+@contextmanager
+def station_job_process(args, **options):
+    from packages.dynamic_workflow.station_windows_process import start_in_job
+
+    process = None
+    try:
+        with _windows_job() as (job, api):
+            process = start_in_job(job, api, args, **options)
+            yield process
+    finally:
+        if process is not None:
+            try:
+                process.close()
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise WindowsJobCleanupError("未能确认工位内核退出") from exc
+
+
+@contextmanager
 def browser_process(args, **options):
     if os.name == "nt":
-        with _windows_job() as attach:
-            process = subprocess.Popen(args, creationflags=0x00000004, **options)  # CREATE_SUSPENDED
-            attach(process)
+        with windows_job_process(args, **options) as process:
             yield process
-        process.wait(timeout=5)
     else:
         from packages.dynamic_workflow.stage_kernel import _stop
 

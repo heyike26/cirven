@@ -5,6 +5,7 @@
 .as-titleband[data-has-center=true]{padding-right:0;display:grid;grid-template-columns:minmax(112px,1fr) minmax(100px,min(440px,40vw)) minmax(180px,1fr)}
 .as-titleband[data-has-center=true] .as-titleband-trailing{padding-right:148px}
 .as-agent-header>.as-supervisor-command-center{flex:1;max-width:280px;margin-left:auto}
+.as-titleband-center>.as-supervisor-command-center[data-mixed=true]{width:100%}
 @media(max-width:760px){
   .as-titleband[data-has-center=true]{grid-template-columns:minmax(40px,1fr) minmax(92px,160px) 180px;gap:8px}
   .as-titleband[data-has-center=true] .as-titleband-leading>strong{display:none}

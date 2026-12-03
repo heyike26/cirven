@@ -121,6 +121,12 @@ def _digest(value): return hashlib.sha256(_canonical(value).encode("utf-8")).hex
 def _classification(value):
     status = value["source_status"].upper()
     code = (value.get("actual_error_code") or "").upper()
+    if value["key"]["kind"] == "station_worker":
+        return {"STATION_STARTING": "RUNNING", "STATION_RUNNING": "RUNNING",
+                "STATION_WAITING_FOR_DISPATCH": "RUNNING", "STATION_RECONNECTING": "RUNNING",
+                "STATION_PAUSING": "CANCEL_REQUESTED", "STATION_PAUSED": "CANCELLED",
+                "STATION_STOPPED": "CANCELLED",
+                "STATION_FINISHED": "EXECUTION_RETURNED", "STATION_FAILED": "EXECUTION_ERROR"}.get(status, "NEEDS_CHECK")
     if status in {"TIMED_OUT", "TIMEOUT"} or code in {
         "TIMEOUT", "TIMED_OUT", "MODEL_TIMEOUT", "REQUEST_TIMEOUT", "DEADLINE_EXCEEDED", "SERVICE_TIMEOUT",
         "TIMEOUTERROR", "CONNECTTIMEOUT", "READTIMEOUT", "WRITETIMEOUT", "POOLTIMEOUT", "HTTP_TIMEOUT"}:
@@ -348,6 +354,9 @@ class GlobalSupervisor:
 
     @staticmethod
     def _observation_status(value, epoch):
+        if (value["key"]["kind"] == "station_worker" and value["source_status"] in
+                {"STATION_PAUSED", "STATION_STOPPED", "STATION_FINISHED", "STATION_FAILED"}):
+            return "CURRENT"
         return "STALE" if epoch - _parse_time(value["observed_at"]).timestamp() > value["fresh_for_seconds"] else "CURRENT"
 
     def _task_view(self, value):

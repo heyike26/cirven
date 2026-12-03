@@ -6,7 +6,9 @@ Existing D: installations and inputs remain read-only to this command.
 """
 from __future__ import annotations
 import argparse
+import ast
 import base64
+from collections import Counter
 import csv
 from email.parser import BytesParser
 import hashlib
@@ -39,6 +41,21 @@ SOURCE_TREES = ('apps/api', 'apps/web', 'apps/desktop-host', 'apps/agent-shell/d
     'apps/agent-shell/src', 'packages', 'profiles', 'contracts', 'toolchain/opencode-plugins/dynamic-workflow',
     'toolchain/opencode-plugins/change-review', 'toolchain/opencode-plugins/native-review-context',
     'toolchain/opencode-plugins/native-message-context','toolchain/opencode-plugins/model-authority')
+PORTABLE_SOURCE_OVERRIDES = {
+    'profiles/environment.json': 'environment.json',
+    'profiles/stack.lock.json': 'stack.lock.json',
+    'apps/web/assets/fonts/README.md': 'web-fonts.md',
+}
+WEB_DEVELOPMENT_FILES = {
+    'apps/web/assets/app.js.orig', 'apps/web/assets/fonts/.gitignore', 'apps/web/assets/fonts/.gitattributes',
+}
+WEB_DEVELOPMENT_PREFIXES = (
+    'apps/web/assets/fonts/generation/wheels/', 'apps/web/assets/fonts/generation/licenses/',
+)
+WORKFLOW_CONTRACT = 'packages/dynamic_workflow/stage_contracts.py'
+WORKFLOW_BROWSER_RUNTIME = 'runtime/workflow-browser'
+WORKFLOW_BROWSER_LOCK = 'workflow-browser-windows-x64.json'
+WORKFLOW_BROWSER_PROVENANCE = 'provenance/' + WORKFLOW_BROWSER_LOCK
 CHANGE_REVIEW_PREFIX = 'toolchain/opencode-plugins/change-review'
 CHANGE_REVIEW_MEMBERS = frozenset({'index.mjs', 'files.mjs', 'intent.mjs', 'budget.mjs', 'lineage.mjs', 'package.json', 'README.md'})
 LEGACY_CHANGE_REVIEW_MEMBERS = CHANGE_REVIEW_MEMBERS - {'lineage.mjs'}
@@ -56,11 +73,21 @@ ENTRYPOINTS = {'python': 'runtime/python/python.exe', 'electron': 'runtime/elect
     'main': 'apps/desktop-host/main.cjs', 'component_manifest': 'toolchain/components/cua-driver-shell-v014/MANIFEST.json',
     'readonly_manifest': 'toolchain/policies/native-collaboration-readonly-v1.yaml'}
 SOURCE_EXTRAS = ('plugins/vscode-companion/protocol.json','plugins/vscode-companion/work-input-wire.cjs','plugins/vscode-companion/work-maintenance-wire.cjs','plugins/vscode-companion/native-export-wire.cjs','plugins/vscode-companion/work-delivery-wire.cjs','plugins/vscode-companion/work-source-wire.cjs','plugins/vscode-companion/test-report-wire.cjs','plugins/vscode-companion/work-requirement-wire.cjs','plugins/vscode-companion/work-case-wire.cjs','plugins/vscode-companion/work-retest-wire.cjs','pyproject.toml','requirements.lock','requirements-core.lock','requirements-runtime.lock',
-    'scripts/native_package_bootstrap.py','scripts/package_native_companion.py',
+    'scripts/native_package_bootstrap.py','scripts/package_native_companion.py','scripts/verify_workflow_delivery.py',
+    'scripts/ui_audit.py','scripts/ui_audit_mcp.py','fixtures/ui-audit/cirven.json','fixtures/ui-audit/cirven.inventory.json',
     'scripts/native_user_state.py','scripts/native_state_protocols.py','scripts/native_maintenance.py','scripts/native_maintenance.ps1','toolchain/ocr/MODELS.json')
-INSTRUCTION_VERSION = 'eeas.portable-help.v8-selected-program-recovery'
+INSTRUCTION_VERSION = 'eeas.portable-help.v9-delivery-verification'
 INSTRUCTION_FILES = ('README_FIRST.md', 'INTRANET_SETUP.md', 'README_FIRST.en.md', 'INTRANET_SETUP.en.md')
 LAUNCHER_FILES = ('START_EEAS.cmd','MAINTAIN_CIRVEN.cmd')
+SERIAL_WHEEL = 'pyserial-3.5-py2.py3-none-any.whl'
+SERIAL_WHEEL_BYTES = 90585
+SERIAL_SHA256 = 'c4451db6ba391ca6ca299fb3ec7bae67a5c55dde170964c7a14ceefec02f2cf0'
+SERIAL_LICENSE = 'toolchain/serial/licenses/pyserial-3.5-LICENSE.txt'
+SERIAL_LICENSE_SHA256 = 'f91cb9813de6a5b142b8f7f2dede630b5134160aedaeaf55f4d6a7e2593ca3f3'
+QUICK_SURFACE_BUILD_FILES = frozenset('apps/desktop-host/' + name for name in (
+    'quick-reply-links.bundle.cjs', 'quick-surface-preload.bundle.cjs',
+    'quick-surface-preload.build.json', 'vendor/marked.cjs',
+))
 IDE_COMPANION_FILES = ('apps/desktop-host/ide-companion-bridge.cjs',
     'apps/desktop-host/ide-api-adapter.cjs', 'plugins/vscode-companion/protocol.json', 'apps/desktop-host/ide-tool-details.cjs', 'apps/desktop-host/ide-context-recovery.cjs', 'apps/desktop-host/ide-native-context-recovery.cjs', 'apps/desktop-host/ide-canonical-native-recovery.cjs', 'apps/desktop-host/ide-canonical-conversations.cjs', 'apps/desktop-host/ide-conversation-configuration.cjs', 'scripts/native_package_bootstrap.py',
     'apps/desktop-host/main.cjs', 'apps/desktop-host/editor-capture-feed.cjs',
@@ -142,6 +169,16 @@ def package_instructions():
 目标须尚无用户数据且未运行；兼容核对通过后，确认恢复，再点“打开目标 App”。
 核对与恢复绑定同一程序和快照；不兼容或中途变化会拒绝，不覆盖当前安装，也不逆向修改数据库。
 不要覆盖正在运行的目录。安装位置或外部 MCP 文件位置变动后，需要核对对应绝对路径配置。
+
+## 核对收到的工作流交付
+
+请从交付方单独取得交付凭证 JSON。在本包根目录打开 PowerShell，运行：
+
+```powershell
+.\runtime\python\python.exe -I -S -B .\scripts\verify_workflow_delivery.py "交付包.zip" --receipt "交付凭证.json"
+```
+
+成功回执会列出已核对的包内文件和已声明的嵌套文件数量。有单独提供的整包 SHA-256 时，增加 `--archive-sha256 摘要` 核对 ZIP 原字节。
 
 ## 第一次连接内网模型
 
@@ -357,6 +394,31 @@ def files_below(root):
             if path.suffix.lower() in {'.pyc', '.pyo'} or name in {'sitecustomize.py', 'usercustomize.py'}:
                 continue
             yield path
+
+
+def add_production_source(source, add):
+    overrides = source / 'packaging/windows'
+    replacements = {}
+    if overrides.exists() or overrides.is_symlink():
+        if not overrides.is_dir() or overrides.is_symlink() or overrides.parent.is_symlink():
+            raise PackageError('Portable Windows inputs require an ordinary source directory')
+        replacements = {name: overrides / path for name, path in PORTABLE_SOURCE_OVERRIDES.items()}
+    for name in SOURCE_TREES:
+        if name in {CHANGE_REVIEW_PREFIX, NATIVE_REVIEW_PREFIX, NATIVE_MESSAGE_PREFIX, MODEL_AUTHORITY_PREFIX}:
+            continue
+        base = source / name
+        if not base.is_dir():
+            raise PackageError('Current production source directory missing: ' + name)
+        for path in files_below(base):
+            destination = name + '/' + path.relative_to(base).as_posix()
+            original_font = (destination.startswith('apps/web/assets/fonts/upstream/')
+                             and path.suffix.lower() == '.ttf')
+            if (destination in WEB_DEVELOPMENT_FILES or destination.startswith(WEB_DEVELOPMENT_PREFIXES)
+                    or original_font or destination in replacements):
+                continue
+            add(path, destination)
+    for name, path in replacements.items():
+        add(path, name)
 
 
 def check_record(site_dir, distribution):
@@ -1089,8 +1151,113 @@ def add_dist_dependency_licenses(source, jobs, add):
                 add(path, target)
 
 
-def make_plan(source_root, runtime_root):
+def workflow_serial_payload(source, runtime, wheel=None):
+    """Admit the workflow's pinned pure wheel without changing the base runtime closure."""
+    pins = [line.strip() for line in (source/'requirements-runtime.lock').read_text('utf-8').splitlines()
+            if line.strip().lower().startswith('pyserial==')]
+    if not pins:
+        if wheel is not None:
+            raise PackageError('This source does not select the serial dependency')
+        return {}
+    if pins != ['pyserial==3.5']:
+        raise PackageError('The workflow serial version differs from the audited wheel')
+    archive = Path(wheel) if wheel is not None else runtime/'toolchain/runtime-wheels'/SERIAL_WHEEL
+    license_file = source/SERIAL_LICENSE
+    try:
+        if (archive.name != SERIAL_WHEEL or archive.is_symlink() or archive.stat().st_size != SERIAL_WHEEL_BYTES
+                or license_file.is_symlink()):
+            raise PackageError('The pinned pySerial wheel and original license must be ordinary files')
+        raw, license_text = archive.read_bytes(), license_file.read_bytes()
+    except OSError as exc:
+        raise PackageError('Supply the pinned pySerial 3.5 wheel with --serial-wheel and retain its source license') from exc
+    if hashlib.sha256(raw).hexdigest() != SERIAL_SHA256 or hashlib.sha256(license_text).hexdigest() != SERIAL_LICENSE_SHA256:
+        raise PackageError('The pySerial wheel or license does not match its pinned SHA-256')
+    dist = 'pyserial-3.5.dist-info/'
+    record = dist + 'RECORD'
+    payload = {}
+    with zipfile.ZipFile(io.BytesIO(raw)) as package:
+        listed = package.namelist()
+        for name, encoded, size in csv.reader(io.StringIO(package.read(record).decode('utf-8'))):
+            target = 'runtime/site-packages/' + name
+            relative_path(Path('/package-plan'), target)
+            if not name.startswith(('serial/', dist)) or target in payload:
+                raise PackageError('The pySerial RECORD contains an unexpected member')
+            data = package.read(name)
+            signature = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode('ascii').rstrip('=')
+            if (encoded, size) != (('', '') if name == record else ('sha256=' + signature, str(len(data)))):
+                raise PackageError('A pySerial wheel member differs from its RECORD')
+            payload[target] = data
+        if sorted(listed) != sorted(name.removeprefix('runtime/site-packages/') for name in payload):
+            raise PackageError('The pySerial archive and RECORD contain different members')
+    return {**payload, 'toolchain/runtime-wheels/' + SERIAL_WHEEL: raw, SERIAL_LICENSE: license_text}
+
+
+def require_desktop_build(jobs):
+    main = jobs.get(ENTRYPOINTS['main'])
+    if main is None or b'./quick-reply-links.bundle.cjs' not in main.read_bytes():
+        return
+    if missing := QUICK_SURFACE_BUILD_FILES - jobs.keys():
+        raise PackageError('Build the native desktop JavaScript before packaging. Missing: ' + ', '.join(sorted(missing)))
+
+
+def add_workflow_browser_runtime(source, runtime, add):
+    """Ship the exact Windows browser closure used for workflow network observations."""
+    observation = source / 'packages/dynamic_workflow/stage_browser_observation.py'
+    if not observation.is_file():
+        return
+    lock = relative_path(source, 'packaging/windows/' + WORKFLOW_BROWSER_LOCK)
+    if not lock.is_file() or lock.stat().st_size > 64 * 1024:
+        raise PackageError('The workflow browser runtime lock is missing or oversized')
+    document = json.loads(lock.read_bytes())
+    rows = document.get('files') if isinstance(document, dict) else None
+    if (not isinstance(rows, list) or not 1 <= len(rows) <= 256
+            or document.get('schema') != 'cirven.workflow-browser-runtime.v1'
+            or document.get('platform') != 'windows-x64'):
+        raise PackageError('Invalid Windows workflow browser runtime lock')
+
+    expected = {}
+    folded = set()
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {'path', 'bytes', 'sha256'}:
+            raise PackageError('Invalid workflow browser runtime member')
+        name, size, digest = row['path'], row['bytes'], row['sha256']
+        relative_path(Path('/workflow-browser'), name)
+        if (name.casefold() in folded or type(size) is not int or size <= 0
+                or not isinstance(digest, str) or not re.fullmatch('[a-f0-9]{64}', digest)):
+            raise PackageError('Invalid or Windows-aliased workflow browser runtime member')
+        expected[name] = row
+        folded.add(name.casefold())
+
+    source_module = ast.parse(observation.read_bytes(), filename=str(observation))
+    pins = [assignment.value for assignment in source_module.body if isinstance(assignment, ast.Assign)
+            and any(isinstance(target, ast.Name) and target.id == 'NETWORK_BROWSER_SHA256'
+                    for target in assignment.targets)]
+    if (len(pins) != 1 or not isinstance(pins[0], ast.Constant) or not isinstance(pins[0].value, str)
+            or expected.get('electron.exe', {}).get('sha256') != pins[0].value):
+        raise PackageError('Workflow browser executable differs from the observation pin')
+    root = relative_path(runtime, WORKFLOW_BROWSER_RUNTIME)
+    if not root.is_dir():
+        raise PackageError('The pinned Windows workflow browser runtime is missing')
+    actual = {}
+    for path in root.rglob('*'):
+        if path.is_symlink():
+            raise PackageError('The Windows workflow browser runtime contains a linked member')
+        if path.is_file():
+            name = path.relative_to(root).as_posix()
+            actual[name] = relative_path(root, name)
+    if actual.keys() != expected.keys():
+        raise PackageError('The Windows workflow browser runtime is incomplete or contains unregistered files')
+    for name, path in actual.items():
+        row = expected[name]
+        if path.stat().st_size != row['bytes'] or sha(path) != row['sha256']:
+            raise PackageError('Workflow browser runtime bytes differ from the lock: ' + name)
+        add(path, WORKFLOW_BROWSER_RUNTIME + '/' + name)
+    add(lock, WORKFLOW_BROWSER_PROVENANCE)
+
+
+def make_plan(source_root, runtime_root, *, serial_wheel=None):
     source, runtime = Path(source_root).resolve(), Path(runtime_root).resolve()
+    serial = workflow_serial_payload(source, runtime, serial_wheel)
     audit = audit_selected_runtime(runtime)
     jobs, destinations = {}, set()
     def add(path, name):
@@ -1106,9 +1273,7 @@ def make_plan(source_root, runtime_root):
             raise PackageError('Production directory missing: ' + str(base))
         for path in files_below(base):
             add(path, name + '/' + path.relative_to(base).as_posix())
-    for name in SOURCE_TREES:
-        if name not in {CHANGE_REVIEW_PREFIX, NATIVE_REVIEW_PREFIX, NATIVE_MESSAGE_PREFIX, MODEL_AUTHORITY_PREFIX}:
-            tree(source / name, name)
+    add_production_source(source, add)
     add_dist_dependency_licenses(source, jobs, add)
     add_workflow_plugin_closure(source, jobs, add)
     add_change_review_plugin_closure(source, jobs, add)
@@ -1118,8 +1283,10 @@ def make_plan(source_root, runtime_root):
     for name in (*SOURCE_EXTRAS, 'apps/desktop-host/package.json', 'apps/agent-shell/package.json'):
         if name not in jobs:
             add(source / name, name)
+    require_desktop_build(jobs)
     for name in ('runtime/python', 'runtime/electron', 'runtime/opencode'):
         tree(runtime / name, name)
+    add_workflow_browser_runtime(source, runtime, add)
     dependency_runtime = installed_record_inventory(runtime,audit)
     for name,item in dependency_runtime['files'].items():
         add(item['source'],name)
@@ -1174,12 +1341,13 @@ def make_plan(source_root, runtime_root):
             raise PackageError('Original OpenCode archive/source failed its pinned manifest')
         add(path, 'toolchain/components/opencode-v1.19.0/' + item['path'])
     return {'jobs':jobs, 'runtime_audit':audit, 'source_root':str(source), 'runtime_root':str(runtime),
-        'ocr_runtime':ocr, 'dependency_runtime':dependency_runtime}
+        'ocr_runtime':ocr, 'dependency_runtime':dependency_runtime, 'workflow_serial':serial}
 
 
-def make_refresh_plan(source_root, runtime_root, *, repair_ocr_runtime=False):
+def make_refresh_plan(source_root, runtime_root, *, repair_ocr_runtime=False, serial_wheel=None):
     """Select only real source/support; no re-copy or claim about dependencies."""
     source, runtime = Path(source_root).resolve(), Path(runtime_root).resolve()
+    serial = workflow_serial_payload(source, runtime, serial_wheel)
     jobs, destinations = {}, set()
     def add(path,name):
         if not path.is_file() or path.is_symlink():
@@ -1188,12 +1356,7 @@ def make_refresh_plan(source_root, runtime_root, *, repair_ocr_runtime=False):
         if name.casefold() in destinations:
             raise PackageError('Windows-aliased refresh destination')
         destinations.add(name.casefold());jobs[name]=path
-    for name in SOURCE_TREES:
-        if name in {CHANGE_REVIEW_PREFIX, NATIVE_REVIEW_PREFIX, NATIVE_MESSAGE_PREFIX, MODEL_AUTHORITY_PREFIX}:
-            continue
-        base=source/name
-        if not base.is_dir():raise PackageError('Current production source directory missing: '+name)
-        for path in files_below(base):add(path,name+'/'+path.relative_to(base).as_posix())
+    add_production_source(source, add)
     add_dist_dependency_licenses(source, jobs, add)
     add_workflow_plugin_closure(source, jobs, add)
     add_change_review_plugin_closure(source, jobs, add)
@@ -1202,6 +1365,7 @@ def make_refresh_plan(source_root, runtime_root, *, repair_ocr_runtime=False):
     add_model_authority_plugin_closure(source, jobs, add)
     for name in SOURCE_EXTRAS:
         add(source/name,name)
+    require_desktop_build(jobs)
     support=runtime/'runtime/opencode-support'
     manifest=_support_ordinary_member(runtime,'runtime/opencode-support/SUPPORT_MANIFEST.json')[0]
     selected=json.loads(manifest.read_bytes())
@@ -1216,8 +1380,10 @@ def make_refresh_plan(source_root, runtime_root, *, repair_ocr_runtime=False):
         add(path,'runtime/opencode-support/'+item['path'])
     for name,archive in _refresh_support_archives(runtime,selected).items():
         add(archive,name)
+    add_workflow_browser_runtime(source, runtime, add)
     plan = {'jobs':jobs,'source_root':str(source),'runtime_root':str(runtime),
-        'runtime_audit':{'scope':'SOURCE_SUPPORT_ONLY_PRESERVED_DEPENDENCIES_NOT_RECOPIED'}}
+            'runtime_audit':{'scope':'SOURCE_SUPPORT_ONLY_PRESERVED_DEPENDENCIES_NOT_RECOPIED'},
+            'workflow_serial':serial}
     if repair_ocr_runtime:
         plan['ocr_runtime_repair'] = ocr_runtime_inventory(source / 'toolchain/ocr/MODELS.json',runtime)
     return plan
@@ -1234,6 +1400,7 @@ def copy_plan(plan, output):
         change_review.update(native_review_job_pins(plan['jobs']))
         change_review.update(native_message_job_pins(plan['jobs']))
         change_review.update(model_authority_job_pins(plan['jobs']))
+        require_desktop_build(plan['jobs'])
         for name, source in sorted(plan['jobs'].items()):
             target = relative_path(output, name)
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -1256,6 +1423,17 @@ def copy_plan(plan, output):
             inventory.append({'path':name, 'sha256':after, 'bytes':target.stat().st_size,
                 'startup_critical':not (name.startswith(('toolchain/runtime-wheels/', 'toolchain/ocr/models/', 'apps/agent-shell/dist/'))
                     or name.endswith(('.zip','.tar.gz','.whl','.ttc','.woff2','.onnx')))})
+        serial = plan.get('workflow_serial', {})
+        for name, data in sorted(serial.items()):
+            target = relative_path(output, name)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open('xb') as member:
+                member.write(data)
+            digest = hashlib.sha256(data).hexdigest()
+            if sha(target) != digest:
+                raise PackageError('A packaged pySerial member changed during copy: ' + name)
+            inventory.append({'path':name, 'sha256':digest, 'bytes':len(data),
+                              'startup_critical':name.startswith('runtime/site-packages/')})
         # Override copied development paths with a per-installation relative interpreter path list.
         pth = output / 'runtime/python/python310._pth'
         pth.parent.mkdir(parents=True, exist_ok=True)
@@ -1289,6 +1467,8 @@ def copy_plan(plan, output):
         ide = ide_companion_metadata(item['path'] for item in inventory)
         if ide is not None:
             manifest['ide_companion'] = ide
+        if serial:
+            manifest['workflow_serial'] = {'version':'3.5','wheel_sha256':SERIAL_SHA256,'members':sorted(serial)}
         verify_plugin_closures(output, manifest)
         (output / 'PACKAGE_MANIFEST.json').write_text(json.dumps(manifest,ensure_ascii=False,sort_keys=True,indent=2)+'\n',encoding='utf-8')
         return manifest
@@ -1296,6 +1476,63 @@ def copy_plan(plan, output):
         # Do not delete an interrupted/failed copy; preserve its actual partial payload.
         (output / 'PACKAGE_FAILED.json').write_text(json.dumps({'status':'FAILED','error_type':type(error).__name__,'copied_files':len(inventory)}))
         raise
+
+
+def workflow_contract_version(raw, label):
+    """Read the active static declaration without importing the source tree."""
+    error = f'Cannot verify the active workflow contract in {label} source'
+    try:
+        tree = ast.parse(raw)
+    except (SyntaxError, UnicodeError, ValueError) as cause:
+        raise PackageError(error) from cause
+    writes = Counter(node.id for node in ast.walk(tree) if isinstance(node, ast.Name)
+                     and isinstance(node.ctx, (ast.Store, ast.Del)))
+    bindings = {}
+    for position, node in enumerate(tree.body):
+        targets = node.targets if isinstance(node, ast.Assign) else (
+            [node.target] if isinstance(node, ast.AnnAssign) else [])
+        for target in targets:
+            if isinstance(target, ast.Name):
+                bindings[target.id] = (position, node.value)
+    name, before = 'CONTRACT_VERSION', len(tree.body)
+    while True:
+        if writes[name] != 1 or name not in bindings:
+            raise PackageError(error)
+        position, value = bindings[name]
+        if position >= before:
+            raise PackageError(error)
+        if isinstance(value, ast.Name):
+            name, before = value.id, position
+            continue
+        if isinstance(value, ast.Constant) and isinstance(value.value, str):
+            match = re.fullmatch(r'cirven\.engineering-stages\.v([1-9][0-9]{0,5})', value.value)
+            if match:
+                return int(match[1])
+        raise PackageError(error)
+
+
+def pin_workflow_contract_refresh(output, old, selected):
+    if WORKFLOW_CONTRACT not in old:
+        return None
+    if WORKFLOW_CONTRACT not in selected:
+        raise PackageError('Current source is missing the installed workflow contract')
+    target = relative_path(output, WORKFLOW_CONTRACT)
+    source = selected[WORKFLOW_CONTRACT]
+    prior = old[WORKFLOW_CONTRACT]
+    try:
+        installed_bytes = target.read_bytes()
+        current_bytes = source if isinstance(source, bytes) else source.read_bytes()
+    except OSError as cause:
+        raise PackageError('Cannot read the installed and current workflow contract sources') from cause
+    if len(installed_bytes) != prior['bytes'] or hashlib.sha256(installed_bytes).hexdigest() != prior['sha256']:
+        raise PackageError('Prior source/support bytes changed before refresh: ' + WORKFLOW_CONTRACT)
+    installed = workflow_contract_version(installed_bytes, 'installed')
+    current = workflow_contract_version(current_bytes, 'current')
+    if current < installed:
+        raise PackageError(f'Workflow contract downgrade refused: installed v{installed}, current v{current}')
+    # Stage the same bytes assessed above even when the working file changes later.
+    selected[WORKFLOW_CONTRACT] = current_bytes
+    return {'previous': f'v{installed}', 'current': f'v{current}'}
 
 
 def refresh_source(plan, output):
@@ -1308,11 +1545,26 @@ def refresh_source(plan, output):
     output = Path(output).resolve()
     manifest = read_manifest(output)
     old = {item['path']:item for item in manifest['files']}
-    prefixes = tuple(name + '/' for name in SOURCE_TREES) + ('scripts/',
+    prefixes = tuple(name + '/' for name in SOURCE_TREES) + (
         'runtime/opencode-support/', 'toolchain/opencode-support/')
     explicit = set(SOURCE_EXTRAS) | set(INSTRUCTION_FILES) | set(LAUNCHER_FILES)
+    if WORKFLOW_BROWSER_PROVENANCE in plan['jobs']:
+        prefixes += (WORKFLOW_BROWSER_RUNTIME + '/',)
+        explicit.add(WORKFLOW_BROWSER_PROVENANCE)
     managed = lambda name: name.startswith(prefixes) or name in explicit
     selected = {name:path for name,path in plan['jobs'].items() if managed(name)}
+    require_desktop_build(selected)
+    workflow_contract = pin_workflow_contract_refresh(output, old, selected)
+    serial = plan.get('workflow_serial', {})
+    if serial:
+        old_names = {name.casefold():name for name in old}
+        selected_names = {name.casefold() for name in selected}
+        for name, data in serial.items():
+            existing = old_names.get(name.casefold())
+            if name.casefold() in selected_names or existing is not None and (
+                existing != name or old[name]['sha256'] != hashlib.sha256(data).hexdigest()
+            ):
+                raise PackageError('The frozen pySerial payload conflicts with existing package members')
     change_review = change_review_job_pins(selected)
     change_review.update(native_review_job_pins(selected))
     change_review.update(native_message_job_pins(selected))
@@ -1347,6 +1599,7 @@ def refresh_source(plan, output):
             selected[name] = item['source']
     if not selected:
         raise PackageError('No real current source/support was selected for refresh')
+    selected.update(serial)
     if any(name.casefold() in {item.casefold() for item in INSTRUCTION_FILES} for name in selected):
         raise PackageError('Generated portable instructions collide with a source refresh payload')
     selected.update(package_instructions())
@@ -1396,8 +1649,10 @@ def refresh_source(plan, output):
             if sha(target) != before or (not generated and sha(source) != before):
                 raise PackageError('Current source changed during refresh: ' + name)
             staged[name] = target
-            new[name] = {'path':name,'sha256':before,'bytes':target.stat().st_size,
-                'startup_critical':name in LAUNCHER_FILES or not (generated or name.startswith('apps/agent-shell/dist/') or name.endswith('.zip'))}
+            critical = (name.startswith('runtime/site-packages/') if name in serial else
+                        name == WORKFLOW_CONTRACT or name in LAUNCHER_FILES or
+                        not (generated or name.startswith('apps/agent-shell/dist/') or name.endswith('.zip')))
+            new[name] = {'path':name,'sha256':before,'bytes':target.stat().st_size,'startup_critical':critical}
         removed = set(old) - set(new)
         for name in sorted(set(staged) | removed):
             target = relative_path(output,name)
@@ -1420,6 +1675,8 @@ def refresh_source(plan, output):
         manifest['files'] = sorted(new.values(),key=lambda item:item['path'])
         manifest['durable_state_protocols'] = state_protocol_metadata(manifest['files'])
         manifest['instructions'] = instruction_manifest()
+        if serial:
+            manifest['workflow_serial'] = {'version':'3.5','wheel_sha256':SERIAL_SHA256,'members':sorted(serial)}
         if ide is None:
             manifest.pop('ide_companion',None)
         else:
@@ -1431,6 +1688,8 @@ def refresh_source(plan, output):
         manifest['source_refresh'] = {'previous_manifest_sha256':previous_sha,
             'history_relative_path':history.relative_to(output).as_posix(),'changed_files':changed,
             'source_root':plan.get('source_root'),'dependency_bytes':'PRESERVED_PREVIOUS_HASH_BINDINGS'}
+        if workflow_contract is not None:
+            manifest['source_refresh']['workflow_contract'] = workflow_contract
         if repair is not None:
             repaired = sorted(set(repair_added + repair_restored + repair_registered))
             report = {**ocr_inventory_summary(repair),'selected_runtime_root':plan.get('runtime_root'),
@@ -1497,6 +1756,7 @@ def main(argv=None):
     parser.add_argument('--refresh-source',action='store_true',help='Refresh a stopped preview; preserve prior source/manifest')
     parser.add_argument('--repair-ocr-runtime',action='store_true',
         help='With --refresh-source only: restore missing pinned OCR wheel members without changing existing runtime bytes')
+    parser.add_argument('--serial-wheel', type=Path, help='Exact pySerial 3.5 wheel for sources that select the serial dependency')
     options=parser.parse_args(argv)
     if options.repair_ocr_runtime and (not options.refresh_source or options.audit_only):
         raise PackageError('--repair-ocr-runtime requires explicit --refresh-source on a stopped preview')
@@ -1509,8 +1769,9 @@ def main(argv=None):
     archive=disk_target(options.archive) if options.archive else None
     if archive is not None and (archive == output or archive in output.parents or archive.exists()):
         raise PackageError('Archive must be a new file distinct from the package directory and its parents')
-    plan=(make_refresh_plan(options.source_root,options.runtime_root,repair_ocr_runtime=options.repair_ocr_runtime)
-        if options.refresh_source else make_plan(options.source_root,options.runtime_root))
+    plan=(make_refresh_plan(options.source_root,options.runtime_root,repair_ocr_runtime=options.repair_ocr_runtime,
+                           serial_wheel=options.serial_wheel)
+        if options.refresh_source else make_plan(options.source_root,options.runtime_root,serial_wheel=options.serial_wheel))
     manifest=refresh_source(plan,output) if options.refresh_source else copy_plan(plan,output)
     receipt={'status':'DEVELOPMENT_PREVIEW_SOURCE_REFRESHED' if options.refresh_source else 'DEVELOPMENT_PREVIEW_PACKAGE_COPIED','output':str(output),'files':len(manifest['files']),
         'manifest_sha256':sha(output/'PACKAGE_MANIFEST.json'),'windows_runtime':'NOT_EXECUTED'}

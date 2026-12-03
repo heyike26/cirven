@@ -34,7 +34,19 @@ const messages={
   RUNNING:['运行中','Running'],WAITING_USER:['等你回复','Waiting for you'],PERMISSION:['等待授权','Waiting for permission'],
   EXECUTION_RETURNED:['执行已返回','Execution returned'],EXECUTION_ERROR:['执行报错','Execution error'],TIMED_OUT:['超时待核查','Timeout needs checking'],
   CANCEL_REQUESTED:['正在取消','Cancellation requested'],CANCELLED:['已取消','Cancelled'],NEEDS_CHECK:['需核查','Needs checking'],
+  STATION_STARTING:['工位启动中','Starting station'],STATION_RUNNING:['工位执行中','Station working'],
+  STATION_WAITING_FOR_DISPATCH:['等待派发','Waiting for dispatch'],STATION_RECONNECTING:['工位重连中','Reconnecting station'],
+  STATION_PAUSING:['工位暂停中','Pausing station'],STATION_PAUSED:['工位已暂停','Station paused'],
+  STATION_STOPPED:['主控已停止联调','Controller stopped the run'],
+  STATION_FINISHED:['代理已结束','Worker finished'],STATION_FAILED:['工位退出异常','Station worker failed'],
+  STATION_EXIT_UNCONFIRMED:['工位退出待核对','Station exit needs checking'],
+  station:['联调工位','Bench station'],stationReport:['联调结论请在原报告核对。','Check the original bench report for the verdict.'],
+  stationsWaiting:['{count} 个工位等待派发','{count} waiting for dispatch'],
+  stationsReconnecting:['{count} 个工位重连中','{count} reconnecting'],
+  attentionShort:['待处理','to review'],dispatchShort:['等待派发','waiting'],reconnectShort:['重连中','reconnecting'],runningShort:['运行中','running'],
   stale:['观察已过期','Observation is stale'],restart:['重启后待核查','Check after restart'],
+  stationRestart:['重启后待核对','Check after restart'],stationStale:['观察过期待核对','Stale observation needs checking'],
+  stationPrevious:['上次观察 · {status}','Last observed · {status}'],
   summary:['{running} 项运行中 · {attention} 项待处理 · {recent} 项最近结束','{running} running · {attention} need attention · {recent} recently ended'],
   filtered:['{count} 项{status}','{count} {status}'],emptyFilter:['没有{status}的任务记录','No recorded tasks are {status}'],
   taskCount:['{count} 项任务','{count} tasks'],open:['查看任务：{name}','Open task: {name}'],
@@ -43,4 +55,16 @@ const messages={
 export type SupervisorCenterMessage=keyof typeof messages;
 export function centerText(locale:SupervisorCenterLocale,key:SupervisorCenterMessage,values:Record<string,string|number>={}){
   return (messages[key][locale==='en'?1:0] as string).replace(/\{(\w+)\}/g,(marker,name)=>Object.hasOwn(values,name)?String(values[name]):marker);
+}
+export function stationTaskCopy(task:{key:{kind:string};label:string;source_status:string},locale:SupervisorCenterLocale){
+  if(task.key.kind!=='station_worker')return;
+  const source=task.source_status;
+  const status=source.startsWith('STATION_')&&Object.hasOwn(messages,source)?centerText(locale,source as SupervisorCenterMessage):undefined;
+  return {label:task.label.replace(/^联调工位(?= [AB] · [a-f0-9]{8}$)/u,centerText(locale,'station')),status,
+    terminal:['STATION_PAUSED','STATION_STOPPED','STATION_FINISHED','STATION_FAILED'].includes(source)};
+}
+
+export function stationObservationCopy(status:string,observation:string|undefined,locale:SupervisorCenterLocale){
+  const reason=observation==='NEEDS_CHECK_AFTER_RESTART'?'stationRestart':observation==='STALE'?'stationStale':undefined;
+  return reason?{primary:centerText(locale,reason),previous:centerText(locale,'stationPrevious',{status})}:{primary:status,previous:undefined};
 }
